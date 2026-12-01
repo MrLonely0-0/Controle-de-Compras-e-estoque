@@ -468,3 +468,91 @@ test("comprador pode solicitar insumo cadastrado, mas não alterar saldo por con
   assert.equal((await command(buyer, "request", { itemId: item.id, remaining: 1, urgent: false, notes: "Não permitido" })).status, 403);
   assert.equal(Number((await state(master)).items.find((i) => i.id === item.id).current_stock), 5);
 });
+
+test("catálogo controla permissões, preços, opções e exclusão lógica", async () => {
+  const suffix = randomUUID();
+  const product = { name: `Produto ${suffix}`, code: `P-${suffix}`, price: 1590, kind: "PRODUCT", options: [] };
+  assert.equal((await command(operator, "catalogProduct", product)).status, 403);
+  assert.equal((await command(admin, "catalogProduct", product)).status, 200);
+  const saved = (await state(master)).catalog.find(p => p.pdv_code === product.code);
+  assert.equal(saved.price_cents, 1590);
+  const combo = { name: `Combo ${suffix}`, code: `C-${suffix}`, price: 1, kind: "COMBO", options: [{ productId: saved.id, price: 1290 }] };
+  assert.equal((await command(admin, "catalogProduct", combo)).status, 200);
+  const storedCombo = (await state(admin)).catalog.find(p => p.pdv_code === combo.code);
+  assert.equal(storedCombo.options[0].product_id, saved.id);
+  assert.equal(storedCombo.options[0].price_cents, 1290);
+  assert.equal((await command(admin, "catalogArchive", { id: saved.id })).status, 409);
+  assert.equal((await command(admin, "catalogProduct", { ...combo, id: storedCombo.id, options: [] })).status, 200);
+  assert.equal((await command(admin, "catalogProduct", { ...product, id: saved.id, price: 1990 })).status, 200);
+  assert.equal((await state(admin)).catalog.find(p => p.id === saved.id).price_cents, 1990);
+  assert.equal((await command(admin, "catalogArchive", { id: saved.id })).status, 200);
+  assert.equal((await state(admin)).catalog.some(p => p.id === saved.id), false);
+  assert.equal((await command(admin, "catalogProduct", { ...product, id: saved.id })).status, 409);
+});
+
+test("ficha pendente não baixa estoque até ser revisada", async () => {
+  const code = `REV-${randomUUID()}`;
+  const item = (await state(master)).items.find(i => i.active && i.deduction_mode === "AUTO" && Number(i.current_stock) >= 1);
+  assert.ok(item);
+  assert.equal((await command(master, "recipe", { name: "Revisão", code, reviewed: false, items: [{ itemId: item.id, quantity: 1 }] })).status, 200);
+  const recipe = (await state(master)).recipes.find(r => r.consumer_code === code);
+  const body = { channel: "Consumer", externalId: randomUUID(), lines: [{ code, quantity: 1 }] };
+  assert.equal((await call("preview-sale", { cookie: operator, body })).status, 409);
+  assert.equal((await command(master, "recipe", { id: recipe.id, name: "Revisão", code, items: [{ itemId: item.id, quantity: 1 }] })).status, 200);
+  assert.equal((await call("preview-sale", { cookie: operator, body })).status, 409);
+  assert.equal((await command(master, "recipe", { id: recipe.id, name: "Revisão", code, reviewed: true, items: [{ itemId: item.id, quantity: 1 }] })).status, 200);
+  assert.equal((await call("preview-sale", { cookie: operator, body })).status, 200);
+});
+
+test("código do catálogo acompanha ficha e exclusão impede baixa", async () => {
+  const suffix = randomUUID(); const code = `L-${suffix}`; const nextCode = `N-${suffix}`;
+  const item = (await state(master)).items.find(i => i.active && i.deduction_mode === "AUTO" && Number(i.current_stock) >= 1);
+  const product = { name: "Vínculo", code, price: null, kind: "PRODUCT", options: [] };
+  assert.equal((await command(master, "catalogProduct", product)).status, 200);
+  assert.equal((await command(master, "recipe", {name:"Vínculo",code,items:[{itemId:item.id,quantity:1}]})).status, 200);
+  const p = (await state(master)).catalog.find(p => p.pdv_code === code);
+  assert.equal((await command(master, "catalogProduct", {...product,id:p.id,code:nextCode})).status, 200);
+  assert.ok((await state(master)).recipes.find(r => r.consumer_code === nextCode));
+  assert.equal((await command(master, "catalogArchive", {id:p.id})).status, 200);
+  assert.equal((await state(master)).recipes.some(r => r.consumer_code === nextCode), false);
+  assert.equal((await call("preview-sale", {cookie:operator,body:{channel:"Consumer",lines:[{code:nextCode,quantity:1}]}})).status,409);
+});
+
+test("baixa manual altera saldo uma vez, impede saldo negativo e registra auditoria", async () => {
+  const name = `Baixa ${randomUUID()}`;
+  assert.equal((await command(master, "item", {name,category:"Mercearia",unit:"kg",current:5,min:0,ideal:5,mode:"MANUAL",active:true})).status,200);
+  const item = (await state(master)).items.find(i => i.name === name);
+  const op = randomUUID(), payload = {itemId:item.id,quantity:1.25,notes:"Teste de saída"};
+  assert.equal((await command(operator,"deduct",payload,op)).status,200);
+  assert.equal((await command(operator,"deduct",payload,op)).status,200);
+  assert.equal(Number((await state(master)).items.find(i=>i.id===item.id).current_stock),3.75);
+  assert.equal((await command(operator,"deduct",{...payload,quantity:4})).status,409);
+  const after = await state(master);
+  assert.equal(Number(after.items.find(i=>i.id===item.id).current_stock),3.75);
+  assert.equal(after.audit.filter(a=>a.entity_id===item.id && a.action==="STOCK_DEDUCTION").length,1);
+});
+
+test("venda com ficha sem insumos elegíveis falha e não registra lote", async () => {
+  const name = `Manual ${randomUUID()}`, code = `MAN-${randomUUID()}`;
+  assert.equal((await command(master,"item",{name,category:"Mercearia",unit:"un",current:5,min:0,ideal:5,mode:"MANUAL",active:true})).status,200);
+  const item=(await state(master)).items.find(i=>i.name===name);
+  assert.equal((await command(master,"recipe",{name,code,items:[{itemId:item.id,quantity:1}]})).status,200);
+  const body={channel:"Consumer",externalId:randomUUID(),lines:[{code,quantity:1}]};
+  assert.equal((await call("preview-sale",{cookie:operator,body})).status,409);
+  assert.equal((await command(operator,"sale",body)).status,409);
+  assert.equal(Number((await state(master)).items.find(i=>i.id===item.id).current_stock),5);
+});
+
+test("baixa por ficha com inclusão manual confirmada desconta uma vez", async () => {
+  const name = `Venda manual ${randomUUID()}`, code = `VM-${randomUUID()}`;
+  assert.equal((await command(master,"settings",{autoMinRequests:false,allowManualInSales:true})).status,200);
+  assert.equal((await command(master,"item",{name,category:"Mercearia",unit:"un",current:10,min:0,ideal:10,mode:"MANUAL",active:true})).status,200);
+  const item=(await state(master)).items.find(i=>i.name===name);
+  assert.equal((await command(master,"recipe",{name,code,items:[{itemId:item.id,quantity:2}]})).status,200);
+  const body={channel:"Consumer",externalId:randomUUID(),includeManual:true,lines:[{code,quantity:2}]};
+  const preview=await call("preview-sale",{cookie:operator,body});
+  assert.equal(preview.status,200); assert.equal(preview.body[0].quantity,4);
+  assert.equal((await command(operator,"sale",body)).status,200);
+  assert.equal((await command(operator,"sale",body)).status,409);
+  assert.equal(Number((await state(master)).items.find(i=>i.id===item.id).current_stock),6);
+});

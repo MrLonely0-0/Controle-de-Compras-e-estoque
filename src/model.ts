@@ -61,8 +61,10 @@ export type Recipe = {
   id: string;
   name: string;
   consumer_code: string;
+  review_required: boolean;
   items: { item_id: string; quantity: number }[];
 };
+export type CatalogProduct = { id: string; name: string; pdv_code: string; price_cents: number | null; kind: "PRODUCT" | "COMBO"; active: boolean; options: { product_id: string; price_cents: number | null }[] };
 export type Audit = {
   id: string;
   user_name: string;
@@ -95,6 +97,7 @@ export type State = {
   history: Price[];
   purchases: Purchase[];
   recipes: Recipe[];
+  catalog: CatalogProduct[];
   audit: Audit[];
   users: User[];
 };

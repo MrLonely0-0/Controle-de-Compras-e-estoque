@@ -15,7 +15,11 @@ DO $$ BEGIN
     ALTER TABLE items ADD CONSTRAINT items_category_fk FOREIGN KEY (category) REFERENCES category_catalog(name);
   END IF;
 END $$;
+CREATE TABLE IF NOT EXISTS catalog_products (id text PRIMARY KEY, name text NOT NULL, pdv_code text NOT NULL UNIQUE, price_cents integer CHECK(price_cents >= 0), kind text NOT NULL CHECK(kind IN ('PRODUCT','COMBO')), active boolean NOT NULL DEFAULT true);
+CREATE TABLE IF NOT EXISTS catalog_combo_options (combo_id text NOT NULL REFERENCES catalog_products(id), product_id text NOT NULL REFERENCES catalog_products(id), price_cents integer CHECK(price_cents >= 0), PRIMARY KEY(combo_id, product_id), CHECK(combo_id <> product_id));
 CREATE TABLE IF NOT EXISTS recipes (id text PRIMARY KEY, name text NOT NULL, consumer_code text UNIQUE NOT NULL);
+ALTER TABLE recipes ADD COLUMN IF NOT EXISTS review_required boolean NOT NULL DEFAULT false;
+ALTER TABLE recipes ADD COLUMN IF NOT EXISTS active boolean NOT NULL DEFAULT true;
 CREATE TABLE IF NOT EXISTS recipe_items (recipe_id text REFERENCES recipes(id) ON DELETE CASCADE, item_id text REFERENCES items(id), quantity numeric(14,3) NOT NULL CHECK(quantity>0), PRIMARY KEY(recipe_id,item_id));
 CREATE TABLE IF NOT EXISTS sales_deductions (id text PRIMARY KEY, channel text NOT NULL CHECK(channel IN ('MenuDino','99Food','iFood')), external_id text NOT NULL, lines jsonb NOT NULL, user_id text REFERENCES users(id), created_at timestamptz NOT NULL DEFAULT now(), UNIQUE(channel,external_id));
 ALTER TABLE sales_deductions ADD COLUMN IF NOT EXISTS channels jsonb NOT NULL DEFAULT '[]'::jsonb;

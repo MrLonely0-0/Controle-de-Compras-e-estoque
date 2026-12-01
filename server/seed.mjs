@@ -107,7 +107,7 @@ export async function seed(password) {
       }
     }
     await q(
-      "INSERT INTO recipes VALUES ('rec1','Yakisoba de frango','YAK-FRANGO')",
+      "INSERT INTO recipes(id,name,consumer_code) VALUES ('rec1','Yakisoba de frango','YAK-FRANGO')",
     );
     await q(
       "INSERT INTO recipe_items VALUES ('rec1','i0',0.18),('rec1','i3',0.25),('rec1','i1',1),('rec1','i2',0.03)",
