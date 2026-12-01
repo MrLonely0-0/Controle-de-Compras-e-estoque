@@ -342,7 +342,8 @@ function App() {
     [busy, setBusy] = useState(false);
   const queueRef = useRef(queue),
     syncRef = useRef(false),
-    toastTimer = useRef(0);
+    toastTimer = useRef(0),
+    refreshSequence = useRef(0);
   const userId = data?.user.id;
   const note = (msg: string) => {
     setToast(msg);
@@ -350,9 +351,12 @@ function App() {
     toastTimer.current = window.setTimeout(() => setToast(""), 4200);
   };
   const refresh = useCallback(async () => {
+    const sequence = ++refreshSequence.current;
     const v = await api<State>("state");
-    setData(v);
-    store("state", { ...v, audit: [], users: [], registrations: [] });
+    if (sequence === refreshSequence.current) {
+      setData(v);
+      store("state", { ...v, audit: [], users: [], registrations: [] });
+    }
     return v;
   }, []);
   const clear = () => {
@@ -481,8 +485,12 @@ function App() {
         data: payload,
         operationId: o.operationId,
       });
-      void refresh().catch(() => {});
-      note("Alteração salva com sucesso.");
+      try {
+        await refresh();
+        note(type === "deduct" || type === "sale" ? "Baixa confirmada no servidor; saldo atualizado." : "Alteração salva com sucesso.");
+      } catch {
+        note("Alteração confirmada no servidor, mas não foi possível atualizar a tela. Recarregue para conferir o saldo.");
+      }
       return true;
     } catch (e) {
       if (
@@ -497,7 +505,7 @@ function App() {
       queueRef.current = [...queueRef.current, o];
       store("operations", queueRef.current);
       setQueue(queueRef.current);
-      note("Salvo neste dispositivo. Sincronizaremos ao reconectar.");
+      note(type === "deduct" ? "Baixa pendente neste dispositivo: o estoque ainda não foi atualizado. Sincronize ao reconectar." : "Salvo neste dispositivo. Sincronizaremos ao reconectar.");
       return true;
     }
   };

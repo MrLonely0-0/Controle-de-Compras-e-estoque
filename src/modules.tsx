@@ -34,6 +34,7 @@ import type {
   Req,
   Line,
   Recipe,
+  CatalogProduct,
   User,
   Price,
 } from "./model";
@@ -452,11 +453,12 @@ export function StockAction({
             </p>
           </>
         )}
-        {type === "deduct" && (
+        {type === "deduct" && (<>
           <Field label={`Quantidade de saída (${item.unit})`}>
             <QtyInput name="quantity" />
           </Field>
-        )}
+          <p className="muted">A baixa só altera o saldo após confirmação do servidor. Se estiver offline, ficará pendente na fila deste dispositivo.</p>
+        </>)}
         <Field label={type === "deduct" ? "Motivo da saída" : "Observações"}>
           <textarea name="notes" maxLength={500} required={type === "deduct"} />
         </Field>
@@ -1589,10 +1591,38 @@ export function Sales({ data, cmd }: { data: State; cmd: Command }) {
     </section>
   );
 }
+function Catalog({data, cmd}: {data: State; cmd: Command}) {
+  const [edit,setEdit] = useState<CatalogProduct | true | null>(null);
+  const [filter,setFilter] = useState("");
+  return <section className="panel">
+    <div className="panel-header"><div><h2>Produtos e combos</h2><p>Cadastre produtos, preços e opções de combos. As fichas abaixo controlam a baixa; o catálogo não registra vendas automaticamente.</p></div><Button kind="primary" onClick={() => setEdit(true)}><Plus size={18}/> Novo produto</Button></div>
+    <div className="padded stack"><Field label="Pesquisar por nome ou código"><input value={filter} onChange={e => setFilter(e.target.value)} /></Field>
+    {(data.catalog || []).filter(p => (p.name + " " + p.pdv_code).toLowerCase().includes(filter.toLowerCase())).map(p => <div className="list-row" key={p.id}><div><strong>{p.name}</strong><small>{p.pdv_code} · {p.kind === "COMBO" ? `Combo · ${p.options.length} opções` : "Produto"} · {p.price_cents == null ? "Sem preço" : money(p.price_cents)}</small></div><Button onClick={() => setEdit(p)}><Pencil size={15}/> Editar</Button><Button onClick={async () => { if (window.confirm(`Excluir ${p.name} do catálogo? O histórico será preservado.`)) await cmd("catalogArchive", {id:p.id}); }}><Trash2 size={15}/> Excluir</Button></div>)}
+    {!(data.catalog || []).length && <Empty>Nenhum produto cadastrado.</Empty>}</div>
+    {edit && <CatalogForm key={edit === true ? "new" : edit.id} data={data} product={edit === true ? undefined : edit} cmd={cmd} close={() => setEdit(null)}/>}
+  </section>;
+}
+function CatalogForm({data, product, cmd, close}: {data: State; product?: CatalogProduct; cmd: Command; close: () => void}) {
+  const [kind,setKind] = useState<"PRODUCT" | "COMBO">(product?.kind || "PRODUCT");
+  const [options,setOptions] = useState<{productId:string; price:string}[]>(product?.options.map(o => ({productId:o.product_id, price:o.price_cents == null ? "" : (o.price_cents / 100).toFixed(2)})) || []);
+  return <Modal title={product ? "Editar produto ou combo" : "Novo produto ou combo"} onClose={close}>
+    <Form close={close} save={async f => {
+      const parsePrice = (s:string) => { if (!s.trim()) return null; const n=readMoney(s); if (!Number.isSafeInteger(n) || n<0 || n>100000000) throw new Error("Informe um preço válido em reais."); return n; };
+      if (await cmd("catalogProduct", { id:product?.id, name: forms.text.parse(str(f,"name")), code: forms.text.parse(str(f,"code")), kind, price:parsePrice(str(f,"price")), options:kind === "COMBO" ? options.map(o => ({productId:o.productId,price:parsePrice(o.price)})) : [] })) close();
+    }}>
+      <Field label="Produto"><input name="name" defaultValue={product?.name} required /></Field>
+      <Field label="Código PDV"><input name="code" defaultValue={product?.pdv_code} required /></Field>
+      <Field label="Preço de venda em reais (opcional)"><input name="price" inputMode="decimal" defaultValue={product?.price_cents == null ? "" : (product.price_cents/100).toFixed(2)} placeholder="Ex.: 39,90" /></Field>
+      <Field label="Tipo"><select value={kind} onChange={e => setKind(e.target.value as "PRODUCT" | "COMBO")}><option value="PRODUCT">Produto</option><option value="COMBO">Combo</option></select></Field>
+      {kind === "COMBO" && <div className="stack"><p>Opções disponíveis: não são baixadas automaticamente como se todas fossem escolhidas.</p>{(data.catalog || []).filter(p => p.kind === "PRODUCT" && p.id !== product?.id).map(p => { const option=options.find(o=>o.productId===p.id); return <div className="form-grid" key={p.id}><label className="check"><input type="checkbox" checked={!!option} onChange={e => setOptions(current => e.target.checked ? [...current,{productId:p.id,price:""}] : current.filter(o=>o.productId!==p.id))}/>{p.name} · {p.pdv_code}</label>{option && <Field label="Preço da opção no combo (opcional)"><input inputMode="decimal" value={option.price} onChange={e => setOptions(current => current.map(o => o.productId===p.id ? {...o,price:e.target.value}:o))} /></Field>}</div>;})}</div>}
+    </Form>
+  </Modal>;
+}
 export function Recipes({ data, cmd }: { data: State; cmd: Command }) {
   const [edit, setEdit] = useState<Recipe | true | null>(null);
   return (
     <>
+      <Catalog data={data} cmd={cmd} />
       <section className="panel">
         <div className="panel-header">
           <div>
@@ -1612,12 +1642,13 @@ export function Recipes({ data, cmd }: { data: State; cmd: Command }) {
               <div>
                 <strong>{r.name}</strong>
                 <small>
-                  {r.consumer_code} · {r.items.length} insumos
+                  {r.consumer_code} · {r.items.length} insumos {r.review_required ? "· Revisão obrigatória" : ""}
                 </small>
               </div>
               <Button onClick={() => setEdit(r)}>
                 <Pencil size={15} /> Editar
               </Button>
+              <Button onClick={async () => { if (window.confirm(`Excluir a ficha ${r.name}? O histórico será preservado.`)) await cmd("recipeArchive", {id:r.id}); }}><Trash2 size={15}/> Excluir</Button>
             </div>
           ))}
         </div>
@@ -1673,12 +1704,14 @@ function RecipeForm({
               id: recipe?.id,
               name: forms.text.parse(str(f, "name")),
               code: forms.text.parse(str(f, "code")),
+              reviewed: recipe?.review_required ? f.get("reviewed") === "on" : true,
               items,
             })
           )
             close();
         }}
       >
+        {recipe?.review_required && <div className="info-box"><strong>Revisão obrigatória</strong><p>Confira código PDV, todos os insumos, quantidades e unidades antes de habilitar a baixa. Salve sem marcar se ainda houver dúvidas.</p><label className="check"><input type="checkbox" name="reviewed"/> Conferi esta ficha e autorizo seu uso em baixas.</label></div>}
         <Field label="Produto vendido">
           <input name="name" defaultValue={recipe?.name} required />
         </Field>

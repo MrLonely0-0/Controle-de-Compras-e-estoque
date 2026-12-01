@@ -125,10 +125,14 @@ const schemas = {
       .max(100),
   }),
   sale,
+  catalogProduct: z.object({ id: key.optional(), name: text, code: text, price: cents.nullable(), kind: z.enum(["PRODUCT", "COMBO"]), options: z.array(z.object({ productId: key, price: cents.nullable() })).max(200).default([]) }).refine(v => v.kind === "COMBO" || v.options.length === 0, "Apenas combos podem ter opções.").refine(v => new Set(v.options.map(o => o.productId)).size === v.options.length, "Opções duplicadas."),
+  catalogArchive: z.object({ id: key }),
+  recipeArchive: z.object({ id: key }),
   recipe: z.object({
     id: key.optional(),
     name: text,
     code: text,
+    reviewed: z.boolean().optional(),
     items: z
       .array(z.object({ itemId: key, quantity: positive }))
       .min(1)
@@ -167,6 +171,9 @@ const permissions = {
   purchase: buyers,
   sale: stock,
   recipe: managers,
+  catalogProduct: managers,
+  catalogArchive: managers,
+  recipeArchive: managers,
   user: ["ADM_MASTER"],
   settings: ["ADM_MASTER"],
   deleteItem: ["ADM_MASTER"],
@@ -374,9 +381,10 @@ app.get("/api/state", async (r, s) => {
         : [],
       recipes: stock.includes(role)
         ? await q(
-            "SELECT r.*,coalesce((SELECT jsonb_agg(to_jsonb(ri)) FROM recipe_items ri WHERE ri.recipe_id=r.id),'[]') items FROM recipes r ORDER BY name",
+            "SELECT r.*,coalesce((SELECT jsonb_agg(to_jsonb(ri)) FROM recipe_items ri WHERE ri.recipe_id=r.id),'[]') items FROM recipes r WHERE r.active ORDER BY name",
           )
         : [],
+      catalog: stock.includes(role) ? await q(`SELECT p.*, coalesce((SELECT jsonb_agg(to_jsonb(o) ORDER BY o.product_id) FROM catalog_combo_options o WHERE o.combo_id=p.id),'[]') options FROM catalog_products p WHERE p.active ORDER BY p.name`) : [],
       audit: managers.includes(role)
         ? await q(
             "SELECT * FROM audit_logs WHERE ($1='ADM_MASTER' OR user_role<>'ADM_MASTER') ORDER BY created_at DESC",
@@ -414,12 +422,19 @@ async function plan(c, b, lock = false) {
       "SELECT * FROM recipes WHERE consumer_code=$1",
       [line.code],
     );
+    const catalogEntry = (await c.query("SELECT active,kind FROM catalog_products WHERE pdv_code=$1", [line.code])).rows[0];
+    if (catalogEntry && (!catalogEntry.active || catalogEntry.kind === "COMBO")) throw fail("Produto excluído ou combo sem seleção detalhada; não é possível baixar automaticamente.", 409);
+    if (!recipe.active) throw fail("Ficha excluída; não é possível registrar vendas.", 409);
+    if (recipe.review_required) throw fail(`A ficha ${recipe.name} precisa ser revisada antes de registrar vendas.`, 409);
+    const inactive = (await c.query("SELECT 1 FROM recipe_items ri JOIN items i ON i.id=ri.item_id WHERE ri.recipe_id=$1 AND NOT i.active LIMIT 1", [recipe.id])).rows.length;
+    if (inactive) throw fail(`A ficha ${recipe.name} contém insumo inativo; revise antes de registrar vendas.`, 409);
     const rows = (
       await c.query(
         "SELECT i.*,ri.quantity FROM recipe_items ri JOIN items i ON i.id=ri.item_id WHERE ri.recipe_id=$1 AND i.active AND ($2 OR i.deduction_mode='AUTO')",
         [recipe.id, b.includeManual],
       )
     ).rows;
+    if (!rows.length) throw fail(`A ficha ${recipe.name} não possui insumos elegíveis para baixa. Confira a ficha e a configuração de baixa manual.`, 409);
     for (const i of rows) {
       map[i.id] ??= 0;
       map[i.id] += Math.round(Number(i.quantity) * 1000) * line.quantity;
@@ -806,11 +821,51 @@ app.post("/api/commands/:type", async (r, s) => {
         );
       await audit("CREATE", "sales_deductions", k, b.externalId || k, null, n);
     }
+    if (t === "catalogProduct") {
+      const k = b.id || id();
+      const old = b.id ? await one(c, "SELECT * FROM catalog_products WHERE id=$1 FOR UPDATE", [k]) : null;
+      if (old && !old.active) throw fail("Produto excluído; não é possível editá-lo.", 409);
+      if (old && old.kind !== b.kind && (await q("SELECT 1 FROM catalog_combo_options WHERE product_id=$1 LIMIT 1", [k])).rows.length) throw fail("Remova o produto dos combos antes de mudar seu tipo.", 409);
+      for (const option of b.options) {
+        if (option.productId === k) throw fail("Combo não pode conter a si mesmo.");
+        const product = await one(c, "SELECT id,kind,active FROM catalog_products WHERE id=$1 FOR UPDATE", [option.productId]);
+        if (!product.active || product.kind !== "PRODUCT") throw fail("Selecione produtos ativos como opções.");
+      }
+      const previousOptions = old ? (await q("SELECT * FROM catalog_combo_options WHERE combo_id=$1", [k])).rows : [];
+      const n = await one(c, "INSERT INTO catalog_products(id,name,pdv_code,price_cents,kind) VALUES($1,$2,$3,$4,$5) ON CONFLICT(id) DO UPDATE SET name=$2,pdv_code=$3,price_cents=$4,kind=$5 RETURNING *", [k,b.name,b.code,b.price,b.kind]);
+      if (old && old.pdv_code !== b.code) {
+        const linked = (await q("SELECT * FROM recipes WHERE consumer_code=$1 FOR UPDATE", [old.pdv_code])).rows[0];
+        if (linked) {
+          const updated = await one(c, "UPDATE recipes SET consumer_code=$1 WHERE id=$2 RETURNING *", [b.code,linked.id]);
+          await audit("UPDATE", "recipes", linked.id, linked.name, linked, updated);
+        }
+      }
+      await q("DELETE FROM catalog_combo_options WHERE combo_id=$1", [k]);
+      for (const option of b.options) await q("INSERT INTO catalog_combo_options(combo_id,product_id,price_cents) VALUES($1,$2,$3)",[k,option.productId,option.price]);
+      await audit(old ? "UPDATE" : "CREATE", "catalog_products", k, b.name, old ? {...old,options:previousOptions} : null, {...n,options:b.options});
+    }
+    if (t === "catalogArchive") {
+      const old = await one(c,"SELECT * FROM catalog_products WHERE id=$1 FOR UPDATE",[b.id]);
+      if (!old.active) throw fail("Produto já excluído.",409);
+      if ((await q("SELECT 1 FROM catalog_combo_options o JOIN catalog_products p ON p.id=o.combo_id WHERE o.product_id=$1 AND p.active LIMIT 1",[b.id])).rows.length) throw fail("Remova este produto dos combos ativos antes de excluí-lo.",409);
+      const n = await one(c,"UPDATE catalog_products SET active=false WHERE id=$1 RETURNING *",[b.id]);
+      const linked = (await q("SELECT * FROM recipes WHERE consumer_code=$1 AND active FOR UPDATE",[old.pdv_code])).rows[0];
+      if (linked) { const archived = await one(c,"UPDATE recipes SET active=false WHERE id=$1 RETURNING *",[linked.id]); await audit("DELETE","recipes",linked.id,linked.name,linked,archived); }
+      await audit("DELETE","catalog_products",b.id,old.name,old,n);
+    }
+    if (t === "recipeArchive") {
+      const old = await one(c,"SELECT * FROM recipes WHERE id=$1 FOR UPDATE",[b.id]);
+      if (!old.active) throw fail("Ficha já excluída.",409);
+      const updated = await one(c,"UPDATE recipes SET active=false WHERE id=$1 RETURNING *",[b.id]);
+      await audit("DELETE","recipes",b.id,old.name,old,updated);
+    }
     if (t === "recipe") {
+      if (b.reviewed && b.code.startsWith("PENDENTE:")) throw fail("Substitua o código pendente pelo código PDV antes de habilitar a ficha.");
       const k = b.id || id();
       const before = b.id
         ? await one(c, "SELECT * FROM recipes WHERE id=$1 FOR UPDATE", [k])
         : null;
+      if (before && !before.active) throw fail("Ficha excluída; não é possível editá-la.",409);
       const old = before
         ? {
             ...before,
@@ -821,8 +876,8 @@ app.post("/api/commands/:type", async (r, s) => {
         : null;
       const n = await one(
         c,
-        "INSERT INTO recipes VALUES($1,$2,$3) ON CONFLICT(id) DO UPDATE SET name=$2,consumer_code=$3 RETURNING *",
-        [k, b.name, b.code],
+        "INSERT INTO recipes(id,name,consumer_code,review_required) VALUES($1,$2,$3,$4) ON CONFLICT(id) DO UPDATE SET name=$2,consumer_code=$3,review_required=$4 RETURNING *",
+        [k, b.name, b.code, b.reviewed === undefined ? (before?.review_required ?? false) : !b.reviewed],
       );
       await q("DELETE FROM recipe_items WHERE recipe_id=$1", [k]);
       for (const i of b.items)
