@@ -6,3 +6,5 @@ release/
 *.log
 test-results/
 playwright-report/
+google_drive/
+entregaveis/

@@ -26,15 +26,17 @@ app.use((_r, s, n) => {
   if (prod)
     s.set({
       "Content-Security-Policy":
-        "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'",
+        "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; img-src 'self' data: https:; style-src 'self' 'unsafe-inline'",
       "Strict-Transport-Security": "max-age=31536000",
     });
   n();
 });
-const roles = ["ADM_MASTER", "ADM", "OPERADOR", "COMPRADOR"];
+const roles = ["ADM_MASTER", "ADM", "OPERADOR", "COMPRADOR", "NUTRICIONISTA"];
+const defaultCategories = ["Embalagens","Proteínas","Hortifrúti","Mercearia","Bebidas","Molhos","Limpeza","Descartáveis"];
 const managers = roles.slice(0, 2),
   stock = [...managers, "OPERADOR"],
-  buyers = [...managers, "COMPRADOR"];
+  buyers = [...managers, "COMPRADOR"],
+  recipeEditors = [...managers, "NUTRICIONISTA"];
 const unit = z.enum(["un", "kg", "g", "L", "ml", "cx", "pct"]);
 const qty = z
   .number()
@@ -47,8 +49,9 @@ const qty = z
 const positive = qty.refine((n) => n > 0, "Informe uma quantidade positiva");
 const cents = z.number().int().min(0).max(100000000);
 const text = z.string().trim().min(1).max(150);
+const reason = z.string().trim().min(1,"Informe um motivo para a movimentação.").max(500,"O motivo pode ter até 500 caracteres.");
 const key = z.string().min(1).max(100);
-const notes = z.string().max(500).default("");
+const notes = z.string().trim().max(500).default("");
 const salesChannel = z.enum(["Consumer", "MenuDino", "99Food", "iFood"]);
 const sale = z.object({
   channel: salesChannel,
@@ -67,7 +70,8 @@ const schemas = {
     z.object({
       id: key,
       decision: z.literal("approve"),
-      role: z.enum(["ADM", "OPERADOR", "COMPRADOR"]),
+      role: z.enum(["ADM", "OPERADOR", "COMPRADOR", "NUTRICIONISTA"]),
+      branchIds: z.array(key).max(100).optional(),
     }),
     z.object({ id: key, decision: z.literal("reject") }),
   ]),
@@ -83,11 +87,16 @@ const schemas = {
       min: qty,
       ideal: qty,
       mode: z.enum(["AUTO", "MANUAL"]),
+      stockReason: z.string().trim().max(500).optional(),
       active: z.boolean().default(true),
     })
     .refine(
       (a) => a.ideal >= a.min,
       "O estoque ideal deve ser igual ou maior que o mínimo",
+    )
+    .refine(
+      (a) => !a.id || !!a.version,
+      "Reabra o insumo para carregar sua versão atual antes de salvar alterações.",
     ),
   request: z.object({
     itemId: key,
@@ -95,7 +104,7 @@ const schemas = {
     urgent: z.boolean(),
     notes,
   }),
-  deduct: z.object({ itemId: key, quantity: positive, notes: text }),
+  deduct: z.object({ itemId: key, quantity: positive, notes: reason }),
   location: z.object({
     id: key.optional(),
     name: text,
@@ -116,6 +125,7 @@ const schemas = {
         z.object({
           requestId: key,
           quantity: positive,
+          unit: unit.optional(),
           unitPrice: cents,
           total: cents,
           priceBasis: z.enum(["unit", "total"]),
@@ -133,11 +143,31 @@ const schemas = {
     name: text,
     code: text,
     reviewed: z.boolean().optional(),
+    additionalCostCents: cents.nullable().optional(),
+    yieldQuantity: positive.nullable().optional(),
+    salePriceCents: cents.nullable().optional(),
     items: z
-      .array(z.object({ itemId: key, quantity: positive }))
+      .array(z.object({ itemId: key, quantity: positive, costCents: cents.nullable().optional() }))
       .min(1)
       .max(100),
   }),
+  branchCreate: z.object({
+    name: text,
+    kind: z.enum(["MATRIZ", "FILIAL"]),
+    address: z.string().trim().max(300).default(""),
+    logoUrl: z.string().trim().max(500).default("").refine(v => !v || (URL.canParse(v) && new URL(v).protocol === "https:"), "O logotipo deve usar uma URL HTTPS."),
+    brandColor: z.string().regex(/^#[0-9A-Fa-f]{6}$/).default("#b94719"),
+  }),
+  branchUpdate: z.object({
+    id: key,
+    name: text,
+    kind: z.enum(["MATRIZ", "FILIAL"]),
+    address: z.string().trim().max(300).default(""),
+    logoUrl: z.string().trim().max(500).default("").refine(v => !v || (URL.canParse(v) && new URL(v).protocol === "https:"), "O logotipo deve usar uma URL HTTPS."),
+    brandColor: z.string().regex(/^#[0-9A-Fa-f]{6}$/).default("#b94719"),
+    active: z.boolean(),
+  }),
+  branchAssignLegacy: z.object({ branchId: key }),
   user: z.object({
     id: key.optional(),
     name: text,
@@ -145,6 +175,7 @@ const schemas = {
     role: z.enum(roles),
     active: z.boolean(),
     password: z.string().min(12).max(128).optional(),
+    branchIds: z.array(key).max(100).optional(),
   }),
   settings: z.object({
     autoMinRequests: z.boolean(),
@@ -165,16 +196,19 @@ const permissions = {
   reviewRegistration: ["ADM_MASTER"],
   item: managers,
   importStock: managers,
-  request: roles,
+  request: [...managers, "OPERADOR", "COMPRADOR"],
   deduct: stock,
   location: buyers,
   purchase: buyers,
   sale: stock,
-  recipe: managers,
+  recipe: recipeEditors,
   catalogProduct: managers,
   catalogArchive: managers,
-  recipeArchive: managers,
+  recipeArchive: recipeEditors,
   user: ["ADM_MASTER"],
+  branchCreate: ["ADM_MASTER"],
+  branchUpdate: ["ADM_MASTER"],
+  branchAssignLegacy: ["ADM_MASTER"],
   settings: ["ADM_MASTER"],
   deleteItem: ["ADM_MASTER"],
   categoryCreate: managers,
@@ -185,6 +219,34 @@ const permissions = {
 };
 const fail = (message, status = 400) =>
   Object.assign(new Error(message), { status });
+const unitMeasures = {
+  g: { family: "mass", factor: 1 }, kg: { family: "mass", factor: 1000 },
+  ml: { family: "volume", factor: 1 }, L: { family: "volume", factor: 1000 },
+};
+function convertQuantity(quantity, from, to) {
+  if (from === to) return quantity;
+  const source = unitMeasures[from], target = unitMeasures[to];
+  if (!source || !target || source.family !== target.family)
+    throw fail(`Não é possível converter ${from} para ${to}.`, 400);
+  return quantity * source.factor / target.factor;
+}
+async function setBranchContext(client, user, branchId, extra = {}) {
+  await client.query(
+    "SELECT set_config('app.user_role',$1,true),set_config('app.user_id',$2,true),set_config('app.branch_id',$3,true),set_config('app.seed_unassigned',$4,true),set_config('app.transfer_target',$5,true),set_config('app.allow_master_audit',$6,true)",
+    [user.role, user.id, branchId || "", extra.seed ? "on" : "off", extra.transferTarget || "", extra.allowMasterAudit ? "on" : "off"],
+  );
+}
+function requireWritableBranch(request) {
+  if (!request.branchId || request.branchId === "__unassigned__" || !request.branchActive)
+    throw fail("Selecione uma filial ativa antes de fazer alterações. Dados sem filial ou de filiais inativas são somente leitura.", 409);
+  return request.branchId;
+}
+async function branchTx(request, callback, branchId = request.branchId, extra = {}) {
+  return tx(async client => {
+    await setBranchContext(client, request.user, branchId, extra);
+    return callback(client);
+  });
+}
 const one = async (c, s, p = []) => {
   const r = (await c.query(s, p)).rows[0];
   if (!r) throw fail("Registro não encontrado.", 404);
@@ -289,6 +351,34 @@ app.use("/api", async (r, _s, n) => {
   r.user = await oneOrUnauthorized(raw);
   n();
 });
+app.use("/api", async (r, _s, n) => {
+  const requested = r.get("x-branch-id") || "";
+  const isMaster = r.user.role === "ADM_MASTER";
+  if (requested === "__unassigned__") {
+    r.branchId = isMaster ? requested : null;
+    return n();
+  }
+  let branchId = requested;
+  if (!branchId && !isMaster) {
+    const memberships = (await query(
+      "SELECT b.id FROM user_branches ub JOIN branches b ON b.id=ub.branch_id WHERE ub.user_id=$1 AND b.active ORDER BY b.name",
+      [r.user.id],
+    )).rows;
+    if (memberships.length === 1) branchId = memberships[0].id;
+  } else if (!branchId && isMaster) {
+    const branches = (await query("SELECT id FROM branches WHERE active ORDER BY name")).rows;
+    if (branches.length === 1) branchId = branches[0].id;
+    else if (branches.length === 0) branchId = "__unassigned__";
+  }
+  if (branchId) {
+    const branch = isMaster
+      ? (await query("SELECT id,active FROM branches WHERE id=$1", [branchId])).rows[0]
+      : (await query("SELECT b.id,b.active FROM user_branches ub JOIN branches b ON b.id=ub.branch_id WHERE ub.user_id=$1 AND b.id=$2 AND b.active", [r.user.id,branchId])).rows[0];
+    r.branchId = branch?.id || null;
+    r.branchActive = branch?.active === true;
+  } else { r.branchId = null; r.branchActive = false; }
+  n();
+});
 async function oneOrUnauthorized(raw) {
   const u = (
     await query(
@@ -350,65 +440,99 @@ app.get("/api/events", (r, s) => {
 });
 app.get("/api/state", async (r, s) => {
   const role = r.user.role;
-  const data = await tx(async (c) => {
+  const branches = role === "ADM_MASTER"
+    ? (await query("SELECT * FROM branches ORDER BY active DESC,kind='MATRIZ' DESC,name")).rows
+    : (await query("SELECT b.* FROM branches b JOIN user_branches ub ON ub.branch_id=b.id WHERE ub.user_id=$1 AND b.active ORDER BY b.kind='MATRIZ' DESC,b.name", [r.user.id])).rows;
+  const legacy = role === "ADM_MASTER"
+    ? await branchTx(r, async client => (await client.query(`
+        SELECT (
+          (SELECT count(*) FROM items WHERE branch_id IS NULL) + (SELECT count(*) FROM stock_movements WHERE branch_id IS NULL) + (SELECT count(*) FROM catalog_products WHERE branch_id IS NULL) +
+          (SELECT count(*) FROM recipes WHERE branch_id IS NULL) + (SELECT count(*) FROM recipe_items WHERE branch_id IS NULL) +
+          (SELECT count(*) FROM catalog_combo_options WHERE branch_id IS NULL) + (SELECT count(*) FROM purchase_requests WHERE branch_id IS NULL) +
+          (SELECT count(*) FROM locations WHERE branch_id IS NULL) + (SELECT count(*) FROM purchases WHERE branch_id IS NULL) +
+          (SELECT count(*) FROM purchase_items WHERE branch_id IS NULL) + (SELECT count(*) FROM sales_deductions WHERE branch_id IS NULL) +
+          (SELECT count(*) FROM audit_logs WHERE branch_id IS NULL AND entity_type NOT IN ('users','registrations','branches','branch_settings'))
+        )::int AS count
+      `)).rows[0].count, "__unassigned__")
+    : 0;
+  const user = {
+    ...r.user,
+    branch_ids: role === "ADM_MASTER"
+      ? []
+      : (await query("SELECT branch_id FROM user_branches WHERE user_id=$1 ORDER BY branch_id", [r.user.id])).rows.map(row => row.branch_id),
+  };
+  const data = await branchTx(r, async c => {
     const q = async (sql, p = []) => (await c.query(sql, p)).rows;
-    return {
-      user: r.user,
-      categories: (await q("SELECT name FROM category_catalog ORDER BY name")).map((row) => row.name),
-      settings: (
-        await q(
-          "SELECT auto_min_requests,allow_manual_in_sales FROM operation_settings",
-        )
-      )[0],
-      items: await q(
-        "SELECT * FROM items ORDER BY CASE WHEN id LIKE 'i%' THEN length(id) ELSE 999 END,id",
-      ),
-      locations: buyers.includes(role)
-        ? await q("SELECT * FROM locations ORDER BY name")
-        : [],
-      requests: await q(
-        `SELECT p.*,u.name requested_by FROM purchase_requests p LEFT JOIN users u ON u.id=p.requested_by_user_id ORDER BY p.created_at DESC,p.id`,
-      ),
-      history: buyers.includes(role)
-        ? await q(
-            `SELECT pi.*,l.name location_name FROM purchase_items pi JOIN purchases p ON p.id=pi.purchase_id JOIN locations l ON l.id=pi.location_id WHERE p.status='COMPLETED' ORDER BY pi.created_at DESC,pi.id`,
-          )
-        : [],
-      purchases: buyers.includes(role)
-        ? await q(
-            "SELECT p.*,l.name location_name FROM purchases p JOIN locations l ON l.id=p.location_id ORDER BY completed_at DESC",
-          )
-        : [],
-      recipes: stock.includes(role)
-        ? await q(
-            "SELECT r.*,coalesce((SELECT jsonb_agg(to_jsonb(ri)) FROM recipe_items ri WHERE ri.recipe_id=r.id),'[]') items FROM recipes r WHERE r.active ORDER BY name",
-          )
-        : [],
-      catalog: stock.includes(role) ? await q(`SELECT p.*, coalesce((SELECT jsonb_agg(to_jsonb(o) ORDER BY o.product_id) FROM catalog_combo_options o WHERE o.combo_id=p.id),'[]') options FROM catalog_products p WHERE p.active ORDER BY p.name`) : [],
-      audit: managers.includes(role)
-        ? await q(
-            "SELECT * FROM audit_logs WHERE ($1='ADM_MASTER' OR user_role<>'ADM_MASTER') ORDER BY created_at DESC",
-            [role],
-          )
-        : [],
-      registrations:
-        role === "ADM_MASTER"
-          ? await q(
-              "SELECT id,name,email,status,created_at,reviewed_at,approved_role FROM registrations ORDER BY created_at DESC",
-            )
-          : [],
-      users:
-        role === "ADM_MASTER"
-          ? await q("SELECT id,name,email,role,active FROM users WHERE deleted_at IS NULL ORDER BY name")
-          : [],
+    const base = {
+      user,
+      branches,
+      active_branch: r.branchId && r.branchId !== "__unassigned__" ? branches.find(branch => branch.id === r.branchId) || null : null,
+      branch_required: !r.branchId,
+      branch_read_only: r.branchId === "__unassigned__" || (!!r.branchId && !r.branchActive),
+      unassigned_selected: r.branchId === "__unassigned__",
+      has_unassigned_data: legacy > 0,
+      unassigned_count: legacy,
+      categories: (await q(`
+        SELECT name FROM category_catalog c
+        WHERE c.name=ANY($1::text[])
+          AND NOT EXISTS (SELECT 1 FROM branch_categories hidden WHERE hidden.branch_id=app_current_branch_id() AND hidden.name=c.name AND NOT hidden.active)
+        UNION
+        SELECT name FROM branch_categories WHERE app_branch_visible(branch_id) AND active
+        ORDER BY name
+      `,[defaultCategories])).map(row => row.name),
+      settings: (await q("SELECT auto_min_requests,allow_manual_in_sales FROM branch_settings WHERE branch_id=app_current_branch_id() LIMIT 1"))[0] || { auto_min_requests: true, allow_manual_in_sales: true },
+      items: [], requests: [], locations: [], history: [], purchases: [], recipes: [], catalog: [], audit: [], movements: [],
+      registrations: [], users: [],
     };
-  });
+    if (role === "ADM_MASTER") {
+      base.registrations = await q("SELECT id,name,email,status,created_at,reviewed_at,approved_role FROM registrations ORDER BY created_at DESC");
+      base.users = await q(`SELECT u.id,u.name,u.email,u.role,u.active,coalesce(array_agg(ub.branch_id) FILTER (WHERE ub.branch_id IS NOT NULL),'{}') AS branch_ids FROM users u LEFT JOIN user_branches ub ON ub.user_id=u.id WHERE u.deleted_at IS NULL GROUP BY u.id ORDER BY u.name`);
+    }
+    if (base.branch_required) return base;
+    base.items = await q(
+      role === "NUTRICIONISTA"
+        ? "SELECT id,name,unit,active FROM items WHERE app_branch_visible(branch_id) ORDER BY CASE WHEN id LIKE 'i%' THEN length(id) ELSE 999 END,id"
+        : "SELECT * FROM items WHERE app_branch_visible(branch_id) ORDER BY CASE WHEN id LIKE 'i%' THEN length(id) ELSE 999 END,id",
+    );
+    if (stock.includes(role)) base.movements = await q(`
+      SELECT m.id,m.item_id,i.name item_name,i.unit,m.user_id,m.user_name,m.user_role,
+        m.operation_id,m.movement_type,m.quantity,m.stock_before,m.stock_after,
+        m.reason,m.source_id,m.created_at
+      FROM stock_movements m JOIN items i ON i.id=m.item_id
+      WHERE app_branch_visible(m.branch_id) AND app_branch_visible(i.branch_id)
+      ORDER BY m.created_at DESC,m.id DESC LIMIT 100
+    `);
+    if (role !== "NUTRICIONISTA") base.requests = await q(
+      `SELECT p.*,u.name requested_by FROM purchase_requests p LEFT JOIN users u ON u.id=p.requested_by_user_id WHERE app_branch_visible(p.branch_id) ORDER BY p.created_at DESC,p.id`,
+    );
+    if (buyers.includes(role)) {
+      base.locations = await q("SELECT * FROM locations WHERE app_branch_visible(branch_id) ORDER BY name");
+      base.history = await q(`SELECT pi.*,l.name location_name FROM purchase_items pi JOIN purchases p ON p.id=pi.purchase_id JOIN locations l ON l.id=pi.location_id WHERE p.status='COMPLETED' AND app_branch_visible(pi.branch_id) AND app_branch_visible(p.branch_id) AND app_branch_visible(l.branch_id) ORDER BY pi.created_at DESC,pi.id`);
+      base.purchases = await q("SELECT p.*,l.name location_name FROM purchases p JOIN locations l ON l.id=p.location_id WHERE app_branch_visible(p.branch_id) AND app_branch_visible(l.branch_id) ORDER BY completed_at DESC");
+    }
+    if (stock.includes(role) || recipeEditors.includes(role)) {
+      base.recipes = await q("SELECT r.*,coalesce((SELECT jsonb_agg(to_jsonb(ri)) FROM recipe_items ri WHERE ri.recipe_id=r.id AND app_branch_visible(ri.branch_id)),'[]') items FROM recipes r WHERE app_branch_visible(r.branch_id) AND r.active ORDER BY name");
+      base.catalog = role === "NUTRICIONISTA"
+        ? await q("SELECT id,name,pdv_code,kind,active,NULL::integer price_cents,'[]'::jsonb options FROM catalog_products WHERE app_branch_visible(branch_id) AND active AND kind='PRODUCT' ORDER BY name")
+        : await q("SELECT p.*,coalesce((SELECT jsonb_agg(to_jsonb(o) ORDER BY o.product_id) FROM catalog_combo_options o WHERE o.combo_id=p.id AND app_branch_visible(o.branch_id)),'[]') options FROM catalog_products p WHERE app_branch_visible(p.branch_id) AND p.active ORDER BY p.name");
+    }
+    if (managers.includes(role)) base.audit = await q("SELECT * FROM audit_logs WHERE app_branch_visible(branch_id) AND ($1='ADM_MASTER' OR user_role<>'ADM_MASTER') ORDER BY created_at DESC", [role]);
+    return base;
+  }, r.branchId);
+  if (role === "ADM_MASTER" && r.branchId && r.branchId !== "__unassigned__") {
+    const globalAudit = await branchTx(r, async client => (await client.query(`
+      SELECT * FROM audit_logs
+      WHERE branch_id IS NULL AND entity_type IN ('users','registrations','branches','branch_settings')
+      ORDER BY created_at DESC,id
+    `)).rows, "__unassigned__");
+    data.audit = [...data.audit, ...globalAudit].sort((a,b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
+  }
   s.json(data);
 });
 async function plan(c, b, lock = false) {
   if (
     b.includeManual &&
-    !(await one(c, "SELECT allow_manual_in_sales FROM operation_settings"))
+    !(await one(c, "SELECT allow_manual_in_sales FROM branch_settings WHERE branch_id=app_current_branch_id()"))
       .allow_manual_in_sales
   )
     throw fail(
@@ -419,18 +543,18 @@ async function plan(c, b, lock = false) {
   for (const line of b.lines) {
     const recipe = await one(
       c,
-      "SELECT * FROM recipes WHERE consumer_code=$1",
+      "SELECT * FROM recipes WHERE app_branch_visible(branch_id) AND consumer_code=$1",
       [line.code],
     );
-    const catalogEntry = (await c.query("SELECT active,kind FROM catalog_products WHERE pdv_code=$1", [line.code])).rows[0];
+    const catalogEntry = (await c.query("SELECT active,kind FROM catalog_products WHERE app_branch_visible(branch_id) AND pdv_code=$1", [line.code])).rows[0];
     if (catalogEntry && (!catalogEntry.active || catalogEntry.kind === "COMBO")) throw fail("Produto excluído ou combo sem seleção detalhada; não é possível baixar automaticamente.", 409);
     if (!recipe.active) throw fail("Ficha excluída; não é possível registrar vendas.", 409);
     if (recipe.review_required) throw fail(`A ficha ${recipe.name} precisa ser revisada antes de registrar vendas.`, 409);
-    const inactive = (await c.query("SELECT 1 FROM recipe_items ri JOIN items i ON i.id=ri.item_id WHERE ri.recipe_id=$1 AND NOT i.active LIMIT 1", [recipe.id])).rows.length;
+    const inactive = (await c.query("SELECT 1 FROM recipe_items ri JOIN items i ON i.id=ri.item_id WHERE ri.recipe_id=$1 AND app_branch_visible(ri.branch_id) AND app_branch_visible(i.branch_id) AND NOT i.active LIMIT 1", [recipe.id])).rows.length;
     if (inactive) throw fail(`A ficha ${recipe.name} contém insumo inativo; revise antes de registrar vendas.`, 409);
     const rows = (
       await c.query(
-        "SELECT i.*,ri.quantity FROM recipe_items ri JOIN items i ON i.id=ri.item_id WHERE ri.recipe_id=$1 AND i.active AND ($2 OR i.deduction_mode='AUTO')",
+        "SELECT i.*,ri.quantity FROM recipe_items ri JOIN items i ON i.id=ri.item_id WHERE ri.recipe_id=$1 AND app_branch_visible(ri.branch_id) AND app_branch_visible(i.branch_id) AND i.active AND ($2 OR i.deduction_mode='AUTO')",
         [recipe.id, b.includeManual],
       )
     ).rows;
@@ -444,7 +568,7 @@ async function plan(c, b, lock = false) {
   for (const k of Object.keys(map).sort()) {
     const i = await one(
       c,
-      "SELECT * FROM items WHERE id=$1" + (lock ? " FOR UPDATE" : ""),
+      "SELECT * FROM items WHERE app_branch_visible(branch_id) AND id=$1" + (lock ? " FOR UPDATE" : ""),
       [k],
     );
     out.push({ item: i, quantity: map[k] / 1000 });
@@ -453,7 +577,8 @@ async function plan(c, b, lock = false) {
 }
 app.post("/api/preview-sale", async (r, s) => {
   if (!stock.includes(r.user.role)) throw fail("Sem permissão.", 403);
-  s.json(await plan({ query }, sale.parse(r.body)));
+  const branchId = requireWritableBranch(r);
+  s.json(await branchTx(r, client => plan(client, sale.parse(r.body)), branchId));
 });
 app.post("/api/commands/:type", async (r, s) => {
   const t = r.params.type;
@@ -464,7 +589,10 @@ app.post("/api/commands/:type", async (r, s) => {
     .parse(r.body);
   const b = schemas[t].parse(data);
   const u = r.user;
+  const globalCommand = ["user", "deleteUser", "reviewRegistration", "branchCreate", "branchUpdate", "branchAssignLegacy"].includes(t);
+  const branchId = globalCommand ? (r.branchId || (u.role === "ADM_MASTER" ? "__unassigned__" : "")) : requireWritableBranch(r);
   await tx(async (c) => {
+    await setBranchContext(c, u, branchId, { allowMasterAudit: globalCommand && u.role === "ADM_MASTER" });
     const q = (sql, p = []) => c.query(sql, p);
     if (
       !(
@@ -494,8 +622,49 @@ app.post("/api/commands/:type", async (r, s) => {
             : "DESKTOP",
         ],
       );
+    if (t === "branchCreate") {
+      const k = id();
+      const branch = await one(c, "INSERT INTO branches(id,name,kind,address,logo_url,brand_color) VALUES($1,$2,$3,$4,$5,$6) RETURNING *", [k,b.name,b.kind,b.address,b.logoUrl,b.brandColor]);
+      await setBranchContext(c,u,k);
+      await q("INSERT INTO branch_settings(branch_id,auto_min_requests,allow_manual_in_sales) SELECT $1,auto_min_requests,allow_manual_in_sales FROM operation_settings ON CONFLICT(branch_id) DO NOTHING", [k]);
+      await audit("CREATE","branches",k,b.name,null,branch);
+    }
+    if (t === "branchUpdate") {
+      const old = await one(c,"SELECT * FROM branches WHERE id=$1 FOR UPDATE",[b.id]);
+      const branch = await one(c,"UPDATE branches SET name=$2,kind=$3,address=$4,logo_url=$5,brand_color=$6,active=$7 WHERE id=$1 RETURNING *",[b.id,b.name,b.kind,b.address,b.logoUrl,b.brandColor,b.active]);
+      await setBranchContext(c,u,b.id,{allowMasterAudit:true});
+      await audit("UPDATE","branches",b.id,b.name,old,branch);
+    }
+    if (t === "branchAssignLegacy") {
+      const target = await one(c,"SELECT * FROM branches WHERE id=$1 AND active FOR UPDATE",[b.branchId]);
+      await setBranchContext(c,u,"__unassigned__",{transferTarget:target.id});
+      await q("SET CONSTRAINTS ALL DEFERRED");
+      const transferred = {};
+      for (const table of ["items","stock_movements","catalog_products","recipes","locations","purchases","sales_deductions","purchase_requests","catalog_combo_options","purchase_items","recipe_items"]) {
+        const result = await q(`UPDATE ${table} SET branch_id=$1 WHERE branch_id IS NULL RETURNING 1`,[target.id]);
+        transferred[table] = result.rowCount;
+      }
+      const auditTransfer = await q(`UPDATE audit_logs SET branch_id=$1
+        WHERE branch_id IS NULL AND entity_type NOT IN ('users','registrations','branches','branch_settings')
+        RETURNING 1`,[target.id]);
+      transferred.audit_logs = auditTransfer.rowCount;
+      await setBranchContext(c,u,target.id);
+      await q(`INSERT INTO branch_categories(branch_id,name,active)
+        SELECT $1,cc.name,true FROM category_catalog cc
+        WHERE cc.name NOT IN ('Embalagens','Proteínas','Hortifrúti','Mercearia','Bebidas','Molhos','Limpeza','Descartáveis')
+          AND EXISTS (SELECT 1 FROM items i WHERE i.branch_id=$1 AND i.category=cc.name)
+        ON CONFLICT(branch_id,name) DO UPDATE SET active=true`,[target.id]);
+      await audit("UPDATE","branches",target.id,`Dados antigos atribuídos a ${target.name}`,null,transferred);
+    }
     const getItem = (k) =>
-      one(c, "SELECT * FROM items WHERE id=$1 FOR UPDATE", [k]);
+      one(c, "SELECT * FROM items WHERE app_branch_visible(branch_id) AND id=$1 FOR UPDATE", [k]);
+    const ensureCategory = async name => {
+      const allowed = await q(`SELECT 1 FROM category_catalog c
+        WHERE c.name=$1 AND c.name=ANY($2::text[])
+          AND NOT EXISTS (SELECT 1 FROM branch_categories hidden WHERE hidden.branch_id=app_current_branch_id() AND hidden.name=c.name AND NOT hidden.active)
+        UNION SELECT 1 FROM branch_categories WHERE app_branch_visible(branch_id) AND active AND name=$1 LIMIT 1`,[name,defaultCategories]);
+      if (!allowed.rows.length) throw fail("A categoria não está disponível nesta filial.",409);
+    };
     const newRequest = async (i, type, remaining, urgent, note) => {
       const k = id();
       const result = (
@@ -528,11 +697,11 @@ app.post("/api/commands/:type", async (r, s) => {
       if (
         i.active &&
         Number(i.current_stock) < Number(i.min_stock) &&
-        (await one(c, "SELECT auto_min_requests FROM operation_settings"))
+        (await one(c, "SELECT auto_min_requests FROM branch_settings WHERE branch_id=app_current_branch_id()"))
           .auto_min_requests &&
         !(
           await q(
-            "SELECT 1 FROM purchase_requests WHERE item_id=$1 AND status IN ('PENDING','IN_CART') LIMIT 1",
+            "SELECT 1 FROM purchase_requests WHERE app_branch_visible(branch_id) AND item_id=$1 AND status IN ('PENDING','IN_CART') LIMIT 1",
             [i.id],
           )
         ).rows.length
@@ -545,17 +714,33 @@ app.post("/api/commands/:type", async (r, s) => {
           "Estoque abaixo do mínimo.",
         );
     };
-    const change = async (i, value, action, note) => {
+    const recordMovement = async (item, next, movementType, note, sourceId = null) => {
+      const before = Number(item.current_stock);
+      const after = Number(next.current_stock);
+      const delta = Math.round((after - before) * 1000) / 1000;
+      if (!delta) return;
+      await q(`INSERT INTO stock_movements
+        (id,item_id,user_id,user_name,user_role,operation_id,movement_type,quantity,stock_before,stock_after,reason,source_id)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,[
+          id(),item.id,u.id,u.name,u.role,operationId,movementType,delta,before,after,
+          String(note || "Movimentação de estoque").trim().slice(0,500),sourceId,
+        ]);
+    };
+    const change = async (i, value, action, note, movementType = "MANUAL_ADJUSTMENT", sourceId = null) => {
       if (value < 0 && !i.active) throw fail("Insumo inativo.");
       const n = await one(
         c,
-        "UPDATE items SET current_stock=round(current_stock+$2::numeric,3),updated_at=now() WHERE id=$1 AND current_stock+$2::numeric>=0 RETURNING *",
+        "UPDATE items SET current_stock=round(current_stock+$2::numeric,3),updated_at=now() WHERE app_branch_visible(branch_id) AND id=$1 AND current_stock+$2::numeric>=0 RETURNING *",
         [i.id, value],
       ).catch((e) => {
-        if (e.status === 404) throw fail(`Saldo insuficiente: ${i.name}.`, 409);
+        if (e.status === 404) {
+          const formatQty = amount => Number(amount).toLocaleString("pt-BR",{maximumFractionDigits:3});
+          throw fail(`Saldo insuficiente para ${i.name}. Disponível: ${formatQty(i.current_stock)} ${i.unit}; solicitado: ${formatQty(Math.abs(value))} ${i.unit}.`, 409);
+        }
         throw e;
       });
       await audit(action, "items", i.id, i.name, i, { ...n, notes: note });
+      await recordMovement(i,n,movementType,note,sourceId);
       return n;
     };
     if (t === "importStock") {
@@ -564,35 +749,53 @@ app.post("/api/commands/:type", async (r, s) => {
       if (new Set(targets).size !== targets.length || new Set(codes).size !== codes.length)
         throw fail("A planilha contém itens ou códigos PDV repetidos. Agrupe as quantidades antes de importar.");
       for (const row of [...b.rows].sort((a, b) => (a.itemId || a.pdvCode).localeCompare(b.itemId || b.pdvCode))) {
+        await ensureCategory(row.category);
         if (row.itemId) {
           const old = await getItem(row.itemId);
           if (!old.active) throw fail(`Insumo inativo: ${old.name}.`, 409);
           if (old.unit !== row.unit) throw fail(`Unidade diferente para ${old.name}; revise a planilha.`, 409);
           if (row.pdvCode && old.pdv_code && old.pdv_code !== row.pdvCode) throw fail(`O código PDV de ${old.name} mudou. Revise o vínculo.`, 409);
           if (row.pdvCode && !old.pdv_code) {
-            const linked = await one(c, "UPDATE items SET pdv_code=$2 WHERE id=$1 RETURNING *", [old.id, row.pdvCode]);
+            const linked = await one(c, "UPDATE items SET pdv_code=$2 WHERE app_branch_visible(branch_id) AND id=$1 RETURNING *", [old.id, row.pdvCode]);
             await audit("UPDATE", "items", old.id, old.name, old, linked);
           }
-          await auto(await change(await getItem(row.itemId), row.quantity, "UPDATE", "Entrada por planilha"));
+          await auto(await change(await getItem(row.itemId), row.quantity, "UPDATE", "Entrada por planilha", "IMPORT_IN"));
         } else {
           const k = id();
           const created = await one(c, "INSERT INTO items(id,name,pdv_code,category,unit,current_stock,min_stock,ideal_stock,deduction_mode,active) VALUES($1,$2,$3,$4,$5,$6,0,0,'MANUAL',true) RETURNING *", [k, row.name, row.pdvCode || null, row.category, row.unit, row.quantity]);
           await audit("CREATE", "items", k, row.name, null, created);
+          await recordMovement({ ...created, current_stock: 0 }, created, "IMPORT_IN", "Saldo inicial por planilha", k);
         }
       }
     }
     if (t === "categoryCreate") {
-      const existing = await q("SELECT name FROM category_catalog WHERE lower(name)=lower($1)", [b.name]);
-      if (existing.rows.length) throw fail("Categoria já cadastrada.", 409);
-      await q("INSERT INTO category_catalog(name) VALUES($1)", [b.name]);
-      await audit("CREATE", "categories", b.name, b.name, null, { name: b.name });
+      const standard = defaultCategories.find(name => name.toLocaleLowerCase("pt-BR") === b.name.toLocaleLowerCase("pt-BR"));
+      const catalogMatch = standard ? null : (await q("SELECT name FROM category_catalog WHERE lower(name)=lower($1) LIMIT 1",[b.name])).rows[0]?.name;
+      const name = standard || catalogMatch || b.name;
+      const existing = await q(`SELECT 1 FROM category_catalog c
+        WHERE c.name=ANY($2::text[]) AND lower(c.name)=lower($1)
+          AND NOT EXISTS (SELECT 1 FROM branch_categories hidden WHERE hidden.branch_id=app_current_branch_id() AND hidden.name=c.name AND NOT hidden.active)
+        UNION SELECT 1 FROM branch_categories WHERE app_branch_visible(branch_id) AND active AND lower(name)=lower($1) LIMIT 1`, [name,defaultCategories]);
+      if (existing.rows.length) throw fail("Categoria já cadastrada nesta filial.", 409);
+      await q("INSERT INTO category_catalog(name) VALUES($1) ON CONFLICT DO NOTHING", [name]);
+      await q("INSERT INTO branch_categories(branch_id,name,active) VALUES(app_current_branch_id(),$1,true) ON CONFLICT(branch_id,name) DO UPDATE SET active=true", [name]);
+      await audit("CREATE", "categories", name, name, null, { name });
     }
     if (t === "categoryDelete") {
-      const found = await q("DELETE FROM category_catalog WHERE name=$1 AND NOT EXISTS (SELECT 1 FROM items WHERE category=$1) RETURNING name", [b.name]);
-      if (!found.rows.length) throw fail("Categoria inexistente ou vinculada a insumos. Altere os insumos antes de excluir.", 409);
+      const item = (await q("SELECT 1 FROM items WHERE app_branch_visible(branch_id) AND category=$1 LIMIT 1", [b.name])).rows.length;
+      if (item) throw fail("Categoria vinculada a insumos desta filial. Altere os insumos antes de excluir.",409);
+      const standard = defaultCategories.find(name => name.toLocaleLowerCase("pt-BR") === b.name.toLocaleLowerCase("pt-BR"));
+      let found;
+      if (standard) {
+        found = await q("INSERT INTO branch_categories(branch_id,name,active) VALUES(app_current_branch_id(),$1,false) ON CONFLICT(branch_id,name) DO UPDATE SET active=false RETURNING name",[standard]);
+      } else {
+        found = await q("DELETE FROM branch_categories WHERE app_branch_visible(branch_id) AND branch_id=app_current_branch_id() AND name=$1 AND active RETURNING name",[b.name]);
+      }
+      if (!found.rows.length) throw fail("Categoria inexistente nesta filial.",409);
       await audit("DELETE", "categories", b.name, b.name, { name: b.name }, null);
     }
     if (t === "item") {
+      await ensureCategory(b.category);
       const k = b.id || id(),
         old = b.id ? await getItem(k) : null;
       if (
@@ -607,15 +810,20 @@ app.post("/api/commands/:type", async (r, s) => {
       if (
         old &&
         old.unit !== b.unit &&
-        (await q("SELECT 1 FROM purchase_items WHERE item_id=$1 LIMIT 1", [k]))
+        (await q("SELECT 1 FROM purchase_items WHERE app_branch_visible(branch_id) AND item_id=$1 LIMIT 1", [k]))
           .rows.length
       )
         throw fail(
           "Não é possível alterar a unidade de insumos com histórico.",
         );
+      const previousStock = Number(old?.current_stock ?? 0);
+      const stockDelta = Math.round((Number(b.current) - previousStock) * 1000) / 1000;
+      const stockReason = b.stockReason?.trim() || "";
+      if (stockDelta !== 0 && !stockReason)
+        throw fail(old ? "Informe o motivo para ajustar o saldo do insumo." : "Informe o motivo para o saldo inicial do insumo.");
       const n = await one(
         c,
-        `INSERT INTO items(id,name,category,unit,current_stock,min_stock,ideal_stock,deduction_mode,active,updated_at,pdv_code) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,now(),$10) ON CONFLICT(id) DO UPDATE SET name=$2,category=$3,unit=$4,current_stock=$5,min_stock=$6,ideal_stock=$7,deduction_mode=$8,active=$9,updated_at=now(),pdv_code=$10 RETURNING *`,
+        `INSERT INTO items(id,name,category,unit,current_stock,min_stock,ideal_stock,deduction_mode,active,updated_at,pdv_code) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,now(),$10) ON CONFLICT(id) DO UPDATE SET name=$2,category=$3,unit=$4,current_stock=$5,min_stock=$6,ideal_stock=$7,deduction_mode=$8,active=$9,updated_at=now(),pdv_code=$10 WHERE items.branch_id=app_current_branch_id() RETURNING *`,
         [
           k,
           b.name,
@@ -630,11 +838,13 @@ app.post("/api/commands/:type", async (r, s) => {
         ],
       );
       await audit(old ? "UPDATE" : "CREATE", "items", k, b.name, old, n);
+      if (stockDelta !== 0)
+        await recordMovement(old || { ...n, current_stock: 0 }, n, old ? "MANUAL_ADJUSTMENT" : "INITIAL", stockReason, k);
       await auto(n);
     }
     if (t === "deleteItem") {
       const i = await getItem(b.id);
-      await q("DELETE FROM items WHERE id=$1", [i.id]);
+      await q("DELETE FROM items WHERE app_branch_visible(branch_id) AND id=$1", [i.id]);
       await audit("DELETE", "items", i.id, i.name, i, null);
     }
     if (t === "request") {
@@ -642,12 +852,7 @@ app.post("/api/commands/:type", async (r, s) => {
       const i = await getItem(b.itemId);
       if (!i.active) throw fail("Insumo inativo.");
       if (b.remaining !== undefined) {
-        const next = await one(
-          c,
-          "UPDATE items SET current_stock=$2,updated_at=now() WHERE id=$1 RETURNING *",
-          [i.id, b.remaining],
-        );
-        await audit("REPORT_STOCK_X", "items", i.id, i.name, i, next);
+        await change(i, Number(b.remaining) - Number(i.current_stock), "REPORT_STOCK_X", b.notes || "Contagem física", "STOCK_COUNT");
       }
       await newRequest(
         i,
@@ -664,6 +869,7 @@ app.post("/api/commands/:type", async (r, s) => {
           -b.quantity,
           "STOCK_DEDUCTION",
           b.notes,
+          "MANUAL_DEDUCTION",
         ),
       );
     if (t === "location") {
@@ -671,11 +877,11 @@ app.post("/api/commands/:type", async (r, s) => {
         throw fail("Sem permissão para editar locais.", 403);
       const k = b.id || id(),
         old = b.id
-          ? await one(c, "SELECT * FROM locations WHERE id=$1 FOR UPDATE", [k])
+          ? await one(c, "SELECT * FROM locations WHERE app_branch_visible(branch_id) AND id=$1 FOR UPDATE", [k])
           : null;
       const n = await one(
         c,
-        `INSERT INTO locations(id,name,type,neighborhood_city,notes,address,latitude,longitude) VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(id) DO UPDATE SET name=$2,type=$3,neighborhood_city=$4,notes=$5,address=$6,latitude=$7,longitude=$8 RETURNING *`,
+        `INSERT INTO locations(id,name,type,neighborhood_city,notes,address,latitude,longitude) VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(id) DO UPDATE SET name=$2,type=$3,neighborhood_city=$4,notes=$5,address=$6,latitude=$7,longitude=$8 WHERE locations.branch_id=app_current_branch_id() RETURNING *`,
         [k, b.name, b.type, b.neighborhood, b.notes, b.address ?? old?.address ?? "", b.latitude === undefined ? (old?.latitude ?? null) : b.latitude, b.longitude === undefined ? (old?.longitude ?? null) : b.longitude],
       );
       await audit(old ? "UPDATE" : "CREATE", "locations", k, b.name, old, n);
@@ -683,7 +889,7 @@ app.post("/api/commands/:type", async (r, s) => {
     if (t === "claim" || t === "cancel") {
       const old = await one(
         c,
-        "SELECT * FROM purchase_requests WHERE id=$1 FOR UPDATE",
+        "SELECT * FROM purchase_requests WHERE app_branch_visible(branch_id) AND id=$1 FOR UPDATE",
         [b.id],
       );
       if (t === "claim" && !b.claimed && old.status === "PENDING") return;
@@ -697,25 +903,31 @@ app.post("/api/commands/:type", async (r, s) => {
         throw fail("Solicitação já encerrada.", 409);
       const n = await one(
         c,
-        "UPDATE purchase_requests SET status=$2,claimed_by_user_id=$3 WHERE id=$1 RETURNING *",
+        "UPDATE purchase_requests SET status=$2,claimed_by_user_id=$3 WHERE app_branch_visible(branch_id) AND id=$1 RETURNING *",
         [
           b.id,
           t === "cancel" ? "CANCELED" : b.claimed ? "IN_CART" : "PENDING",
           t === "claim" && b.claimed ? u.id : null,
         ],
       );
-      const item = await one(c, "SELECT name FROM items WHERE id=$1", [
+      const item = await one(c, "SELECT name FROM items WHERE app_branch_visible(branch_id) AND id=$1", [
         old.item_id,
       ]);
       await audit("UPDATE", "purchase_requests", b.id, item.name, old, n);
     }
     if (t === "purchase") {
-      await one(c, "SELECT * FROM locations WHERE id=$1", [b.locationId]);
+      await one(c, "SELECT * FROM locations WHERE app_branch_visible(branch_id) AND id=$1", [b.locationId]);
       const keys = new Set(b.lines.map((l) => l.requestId));
       if (keys.size !== b.lines.length)
         throw fail("Itens duplicados no carrinho.");
       let subtotal = 0;
       for (const l of b.lines) {
+        const requestedItem = await one(c, "SELECT i.unit FROM purchase_requests p JOIN items i ON i.id=p.item_id AND i.branch_id=app_current_branch_id() WHERE app_branch_visible(p.branch_id) AND p.id=$1", [l.requestId]);
+        const purchaseUnit = l.unit || requestedItem.unit;
+        convertQuantity(1, purchaseUnit, requestedItem.unit);
+        const stockQuantity = convertQuantity(l.quantity, purchaseUnit, requestedItem.unit);
+        if (Math.abs(stockQuantity * 1000 - Math.round(stockQuantity * 1000)) > 0.00001)
+          throw fail(`A quantidade convertida para ${requestedItem.unit} precisa caber em até três casas decimais.`, 400);
         const milli = Math.round(l.quantity * 1000);
         if (
           (l.priceBasis === "unit" &&
@@ -732,7 +944,7 @@ app.post("/api/commands/:type", async (r, s) => {
       const k = id();
       const purchase = await one(
         c,
-        "INSERT INTO purchases VALUES($1,$2,$3,$4,$5,$6,$7,$8,'COMPLETED',now()) RETURNING *",
+        "INSERT INTO purchases(id,location_id,buyer_user_id,subtotal_cents,discount_cents,extra_fee_cents,total_cents,stock_updated,status,completed_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,'COMPLETED',now()) RETURNING *",
         [
           k,
           b.locationId,
@@ -750,7 +962,7 @@ app.post("/api/commands/:type", async (r, s) => {
       )) {
         const req = await one(
           c,
-          "SELECT * FROM purchase_requests WHERE id=$1 FOR UPDATE",
+          "SELECT * FROM purchase_requests WHERE app_branch_visible(branch_id) AND id=$1 FOR UPDATE",
           [l.requestId],
         );
         if (
@@ -774,17 +986,17 @@ app.post("/api/commands/:type", async (r, s) => {
             i.id,
             b.locationId,
             l.quantity,
-            i.unit,
+            l.unit || i.unit,
             l.unitPrice,
             l.total,
           ],
         );
         await audit("CREATE", "purchase_items", line.id, i.name, null, line);
         if (b.updateStock)
-          await change(i, l.quantity, "UPDATE", "Entrada de compra");
+          await change(i, convertQuantity(l.quantity, l.unit || i.unit, i.unit), "UPDATE", `Entrada de compra (${l.quantity} ${l.unit || i.unit})`, "PURCHASE_IN", k);
         const n = await one(
           c,
-          "UPDATE purchase_requests SET status='BOUGHT',claimed_by_user_id=$2 WHERE id=$1 RETURNING *",
+          "UPDATE purchase_requests SET status='BOUGHT',claimed_by_user_id=$2 WHERE app_branch_visible(branch_id) AND id=$1 RETURNING *",
           [req.id, u.id],
         );
         await audit("UPDATE", "purchase_requests", req.id, i.name, req, n);
@@ -801,7 +1013,7 @@ app.post("/api/commands/:type", async (r, s) => {
     if (t === "sale") {
       const channels = b.channels || [b.channel];
       await q("LOCK TABLE sales_deductions IN SHARE ROW EXCLUSIVE MODE");
-      if (b.externalId && (await q("SELECT 1 FROM sales_deductions WHERE external_id=$1 AND (channel=ANY($2::text[]) OR channels ?| $2::text[]) LIMIT 1", [b.externalId, channels])).rows.length)
+      if (b.externalId && (await q("SELECT 1 FROM sales_deductions WHERE app_branch_visible(branch_id) AND external_id=$1 AND (channel=ANY($2::text[]) OR channels ?| $2::text[]) LIMIT 1", [b.externalId, channels])).rows.length)
         throw fail("Já existe uma saída com este identificador em um dos canais selecionados.", 409);
       const results = await plan(c, b, true);
       const k = id();
@@ -817,74 +1029,77 @@ app.post("/api/commands/:type", async (r, s) => {
             -l.quantity,
             "STOCK_DEDUCTION",
             `${channels.join(", ")} • ${b.externalId || k}`,
+            "SALE_DEDUCTION",
+            k,
           ),
         );
       await audit("CREATE", "sales_deductions", k, b.externalId || k, null, n);
     }
     if (t === "catalogProduct") {
       const k = b.id || id();
-      const old = b.id ? await one(c, "SELECT * FROM catalog_products WHERE id=$1 FOR UPDATE", [k]) : null;
+      const old = b.id ? await one(c, "SELECT * FROM catalog_products WHERE app_branch_visible(branch_id) AND id=$1 FOR UPDATE", [k]) : null;
       if (old && !old.active) throw fail("Produto excluído; não é possível editá-lo.", 409);
-      if (old && old.kind !== b.kind && (await q("SELECT 1 FROM catalog_combo_options WHERE product_id=$1 LIMIT 1", [k])).rows.length) throw fail("Remova o produto dos combos antes de mudar seu tipo.", 409);
+      if (old && old.kind !== b.kind && (await q("SELECT 1 FROM catalog_combo_options WHERE app_branch_visible(branch_id) AND product_id=$1 LIMIT 1", [k])).rows.length) throw fail("Remova o produto dos combos antes de mudar seu tipo.", 409);
       for (const option of b.options) {
         if (option.productId === k) throw fail("Combo não pode conter a si mesmo.");
-        const product = await one(c, "SELECT id,kind,active FROM catalog_products WHERE id=$1 FOR UPDATE", [option.productId]);
+        const product = await one(c, "SELECT id,kind,active FROM catalog_products WHERE app_branch_visible(branch_id) AND id=$1 FOR UPDATE", [option.productId]);
         if (!product.active || product.kind !== "PRODUCT") throw fail("Selecione produtos ativos como opções.");
       }
-      const previousOptions = old ? (await q("SELECT * FROM catalog_combo_options WHERE combo_id=$1", [k])).rows : [];
-      const n = await one(c, "INSERT INTO catalog_products(id,name,pdv_code,price_cents,kind) VALUES($1,$2,$3,$4,$5) ON CONFLICT(id) DO UPDATE SET name=$2,pdv_code=$3,price_cents=$4,kind=$5 RETURNING *", [k,b.name,b.code,b.price,b.kind]);
+      const previousOptions = old ? (await q("SELECT * FROM catalog_combo_options WHERE app_branch_visible(branch_id) AND combo_id=$1", [k])).rows : [];
+      const n = await one(c, "INSERT INTO catalog_products(id,name,pdv_code,price_cents,kind) VALUES($1,$2,$3,$4,$5) ON CONFLICT(id) DO UPDATE SET name=$2,pdv_code=$3,price_cents=$4,kind=$5 WHERE catalog_products.branch_id=app_current_branch_id() RETURNING *", [k,b.name,b.code,b.price,b.kind]);
       if (old && old.pdv_code !== b.code) {
-        const linked = (await q("SELECT * FROM recipes WHERE consumer_code=$1 FOR UPDATE", [old.pdv_code])).rows[0];
+        const linked = (await q("SELECT * FROM recipes WHERE app_branch_visible(branch_id) AND consumer_code=$1 FOR UPDATE", [old.pdv_code])).rows[0];
         if (linked) {
-          const updated = await one(c, "UPDATE recipes SET consumer_code=$1 WHERE id=$2 RETURNING *", [b.code,linked.id]);
+          const updated = await one(c, "UPDATE recipes SET consumer_code=$1 WHERE app_branch_visible(branch_id) AND id=$2 RETURNING *", [b.code,linked.id]);
           await audit("UPDATE", "recipes", linked.id, linked.name, linked, updated);
         }
       }
-      await q("DELETE FROM catalog_combo_options WHERE combo_id=$1", [k]);
+      await q("DELETE FROM catalog_combo_options WHERE app_branch_visible(branch_id) AND combo_id=$1", [k]);
       for (const option of b.options) await q("INSERT INTO catalog_combo_options(combo_id,product_id,price_cents) VALUES($1,$2,$3)",[k,option.productId,option.price]);
       await audit(old ? "UPDATE" : "CREATE", "catalog_products", k, b.name, old ? {...old,options:previousOptions} : null, {...n,options:b.options});
     }
     if (t === "catalogArchive") {
-      const old = await one(c,"SELECT * FROM catalog_products WHERE id=$1 FOR UPDATE",[b.id]);
+      const old = await one(c,"SELECT * FROM catalog_products WHERE app_branch_visible(branch_id) AND id=$1 FOR UPDATE",[b.id]);
       if (!old.active) throw fail("Produto já excluído.",409);
-      if ((await q("SELECT 1 FROM catalog_combo_options o JOIN catalog_products p ON p.id=o.combo_id WHERE o.product_id=$1 AND p.active LIMIT 1",[b.id])).rows.length) throw fail("Remova este produto dos combos ativos antes de excluí-lo.",409);
-      const n = await one(c,"UPDATE catalog_products SET active=false WHERE id=$1 RETURNING *",[b.id]);
-      const linked = (await q("SELECT * FROM recipes WHERE consumer_code=$1 AND active FOR UPDATE",[old.pdv_code])).rows[0];
-      if (linked) { const archived = await one(c,"UPDATE recipes SET active=false WHERE id=$1 RETURNING *",[linked.id]); await audit("DELETE","recipes",linked.id,linked.name,linked,archived); }
+      if ((await q("SELECT 1 FROM catalog_combo_options o JOIN catalog_products p ON p.id=o.combo_id AND app_branch_visible(p.branch_id) WHERE app_branch_visible(o.branch_id) AND o.product_id=$1 AND p.active LIMIT 1",[b.id])).rows.length) throw fail("Remova este produto dos combos ativos antes de excluí-lo.",409);
+      const n = await one(c,"UPDATE catalog_products SET active=false WHERE app_branch_visible(branch_id) AND id=$1 RETURNING *",[b.id]);
+      const linked = (await q("SELECT * FROM recipes WHERE app_branch_visible(branch_id) AND consumer_code=$1 AND active FOR UPDATE",[old.pdv_code])).rows[0];
+      if (linked) { const archived = await one(c,"UPDATE recipes SET active=false WHERE app_branch_visible(branch_id) AND id=$1 RETURNING *",[linked.id]); await audit("DELETE","recipes",linked.id,linked.name,linked,archived); }
       await audit("DELETE","catalog_products",b.id,old.name,old,n);
     }
     if (t === "recipeArchive") {
-      const old = await one(c,"SELECT * FROM recipes WHERE id=$1 FOR UPDATE",[b.id]);
+      const old = await one(c,"SELECT * FROM recipes WHERE app_branch_visible(branch_id) AND id=$1 FOR UPDATE",[b.id]);
       if (!old.active) throw fail("Ficha já excluída.",409);
-      const updated = await one(c,"UPDATE recipes SET active=false WHERE id=$1 RETURNING *",[b.id]);
+      const updated = await one(c,"UPDATE recipes SET active=false WHERE app_branch_visible(branch_id) AND id=$1 RETURNING *",[b.id]);
       await audit("DELETE","recipes",b.id,old.name,old,updated);
     }
     if (t === "recipe") {
       if (b.reviewed && b.code.startsWith("PENDENTE:")) throw fail("Substitua o código pendente pelo código PDV antes de habilitar a ficha.");
       const k = b.id || id();
       const before = b.id
-        ? await one(c, "SELECT * FROM recipes WHERE id=$1 FOR UPDATE", [k])
+        ? await one(c, "SELECT * FROM recipes WHERE app_branch_visible(branch_id) AND id=$1 FOR UPDATE", [k])
         : null;
       if (before && !before.active) throw fail("Ficha excluída; não é possível editá-la.",409);
       const old = before
         ? {
             ...before,
             items: (
-              await q("SELECT * FROM recipe_items WHERE recipe_id=$1", [k])
+              await q("SELECT * FROM recipe_items WHERE app_branch_visible(branch_id) AND recipe_id=$1", [k])
             ).rows,
           }
         : null;
       const n = await one(
         c,
-        "INSERT INTO recipes(id,name,consumer_code,review_required) VALUES($1,$2,$3,$4) ON CONFLICT(id) DO UPDATE SET name=$2,consumer_code=$3,review_required=$4 RETURNING *",
-        [k, b.name, b.code, b.reviewed === undefined ? (before?.review_required ?? false) : !b.reviewed],
+        "INSERT INTO recipes(id,name,consumer_code,review_required,additional_cost_cents,yield_quantity,sale_price_cents) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(id) DO UPDATE SET name=$2,consumer_code=$3,review_required=$4,additional_cost_cents=$5,yield_quantity=$6,sale_price_cents=$7 WHERE recipes.branch_id=app_current_branch_id() RETURNING *",
+        [k, b.name, b.code, b.reviewed === undefined ? (before?.review_required ?? false) : !b.reviewed, b.additionalCostCents === undefined ? (before?.additional_cost_cents ?? null) : b.additionalCostCents, b.yieldQuantity === undefined ? (before?.yield_quantity ?? null) : b.yieldQuantity, b.salePriceCents === undefined ? (before?.sale_price_cents ?? null) : b.salePriceCents],
       );
-      await q("DELETE FROM recipe_items WHERE recipe_id=$1", [k]);
+      await q("DELETE FROM recipe_items WHERE app_branch_visible(branch_id) AND recipe_id=$1", [k]);
       for (const i of b.items)
-        await q("INSERT INTO recipe_items VALUES($1,$2,$3)", [
+        await q("INSERT INTO recipe_items(recipe_id,item_id,quantity,cost_cents) VALUES($1,$2,$3,$4)", [
           k,
           i.itemId,
           i.quantity,
+          i.costCents === undefined ? (old?.items.find(item => item.item_id === i.itemId)?.cost_cents ?? null) : i.costCents,
         ]);
       await audit(old ? "UPDATE" : "CREATE", "recipes", k, b.name, old, {
         ...n,
@@ -892,16 +1107,16 @@ app.post("/api/commands/:type", async (r, s) => {
       });
     }
     if (t === "settings") {
-      const old = await one(c, "SELECT * FROM operation_settings FOR UPDATE");
+      const old = await one(c, "SELECT * FROM branch_settings WHERE branch_id=app_current_branch_id() FOR UPDATE");
       const n = await one(
         c,
-        "UPDATE operation_settings SET auto_min_requests=$1,allow_manual_in_sales=$2 RETURNING *",
-        [b.autoMinRequests, b.allowManualInSales],
+        "UPDATE branch_settings SET auto_min_requests=$2,allow_manual_in_sales=$3 WHERE branch_id=$1 RETURNING *",
+        [r.branchId, b.autoMinRequests, b.allowManualInSales],
       );
       await audit(
         "UPDATE",
-        "operation_settings",
-        "global",
+        "branch_settings",
+        r.branchId,
         "Regras da operação",
         old,
         n,
@@ -926,6 +1141,12 @@ app.post("/api/commands/:type", async (r, s) => {
             "Já há uma conta com esse e-mail. Use a gestão de usuários ou recuse esta solicitação.",
             409,
           );
+        const branchIds = b.branchIds || [];
+        if (!branchIds.length) throw fail("Vincule o novo usuário a pelo menos uma filial.");
+        if (new Set(branchIds).size !== branchIds.length) throw fail("Filiais duplicadas.");
+        const validBranches = await q("SELECT id FROM branches WHERE active AND id=ANY($1::text[])",[branchIds]);
+        if (validBranches.rows.length !== branchIds.length) throw fail("Selecione somente filiais ativas.");
+        for (const branchId of branchIds) await q("INSERT INTO user_branches(user_id,branch_id) VALUES($1,$2) ON CONFLICT DO NOTHING",[created.rows[0].id,branchId]);
       }
       const next = await one(
         c,
@@ -957,6 +1178,7 @@ app.post("/api/commands/:type", async (r, s) => {
       const old = await one(c, "SELECT id,name,email,role,active FROM users WHERE id=$1 AND deleted_at IS NULL FOR UPDATE", [b.id]);
       await q("UPDATE users SET active=false, deleted_at=now() WHERE id=$1", [b.id]);
       await q("DELETE FROM sessions WHERE user_id=$1", [b.id]);
+      await q("DELETE FROM user_branches WHERE user_id=$1", [b.id]);
       await audit("DELETE", "users", b.id, old.name, old, { active: false, deleted: true });
     }
     if (t === "user") {
@@ -986,6 +1208,18 @@ app.post("/api/commands/:type", async (r, s) => {
       );
       if (b.password || !b.active)
         await q("DELETE FROM sessions WHERE user_id=$1", [k]);
+      if (b.role === "ADM_MASTER") {
+        await q("DELETE FROM user_branches WHERE user_id=$1",[k]);
+      } else if (b.branchIds !== undefined) {
+        if (!b.branchIds.length) throw fail("Vincule o usuário a pelo menos uma filial.");
+        if (new Set(b.branchIds).size !== b.branchIds.length) throw fail("Filiais duplicadas.");
+        const validBranches = await q("SELECT id FROM branches WHERE active AND id=ANY($1::text[])",[b.branchIds]);
+        if (validBranches.rows.length !== b.branchIds.length) throw fail("Selecione somente filiais ativas.");
+        await q("DELETE FROM user_branches WHERE user_id=$1",[k]);
+        for (const branchId of b.branchIds) await q("INSERT INTO user_branches(user_id,branch_id) VALUES($1,$2)",[k,branchId]);
+      } else if (!b.id && b.role !== "ADM_MASTER") {
+        throw fail("Vincule o novo usuário a pelo menos uma filial.");
+      }
       await audit(old ? "UPDATE" : "CREATE", "users", k, b.name, old, {
         ...n,
         password_changed: !!b.password,

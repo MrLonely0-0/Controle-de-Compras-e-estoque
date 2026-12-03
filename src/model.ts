@@ -1,11 +1,21 @@
 import { z } from "zod";
-export type Role = "ADM_MASTER" | "ADM" | "OPERADOR" | "COMPRADOR";
+export type Role = "ADM_MASTER" | "ADM" | "OPERADOR" | "COMPRADOR" | "NUTRICIONISTA";
 export type User = {
   id: string;
   name: string;
   role: Role;
   email?: string;
   active?: boolean;
+  branch_ids?: string[];
+};
+export type Branch = {
+  id: string;
+  name: string;
+  kind: "MATRIZ" | "FILIAL";
+  address: string;
+  logo_url: string;
+  brand_color: string;
+  active: boolean;
 };
 export type Item = {
   id: string;
@@ -47,6 +57,7 @@ export type Price = {
   item_id: string;
   location_id: string;
   location_name: string;
+  unit: string;
   unit_price_cents: number;
   created_at: string;
 };
@@ -62,9 +73,29 @@ export type Recipe = {
   name: string;
   consumer_code: string;
   review_required: boolean;
-  items: { item_id: string; quantity: number }[];
+  additional_cost_cents: number | null;
+  yield_quantity: number | string | null;
+  sale_price_cents: number | null;
+  items: { item_id: string; quantity: number; cost_cents?: number | null }[];
 };
 export type CatalogProduct = { id: string; name: string; pdv_code: string; price_cents: number | null; kind: "PRODUCT" | "COMBO"; active: boolean; options: { product_id: string; price_cents: number | null }[] };
+export type StockMovement = {
+  id: string;
+  item_id: string;
+  item_name: string;
+  unit: string;
+  user_id: string | null;
+  user_name: string;
+  user_role: Role;
+  operation_id: string;
+  movement_type: "INITIAL" | "MANUAL_ADJUSTMENT" | "MANUAL_DEDUCTION" | "SALE_DEDUCTION" | "PURCHASE_IN" | "STOCK_COUNT" | "IMPORT_IN";
+  quantity: string;
+  stock_before: string;
+  stock_after: string;
+  reason: string;
+  source_id: string | null;
+  created_at: string;
+};
 export type Audit = {
   id: string;
   user_name: string;
@@ -88,6 +119,13 @@ export type Registration = {
 };
 export type State = {
   categories: string[];
+  branches: Branch[];
+  active_branch: Branch | null;
+  branch_required: boolean;
+  branch_read_only: boolean;
+  unassigned_selected: boolean;
+  has_unassigned_data: boolean;
+  unassigned_count: number;
   registrations: Registration[];
   user: User;
   settings: { auto_min_requests: boolean; allow_manual_in_sales: boolean };
@@ -99,11 +137,13 @@ export type State = {
   recipes: Recipe[];
   catalog: CatalogProduct[];
   audit: Audit[];
+  movements: StockMovement[];
   users: User[];
 };
 export type Line = {
   requestId: string;
   quantity: number;
+  unit?: string;
   unitPrice: number;
   total: number;
   priceBasis: "unit" | "total";
@@ -113,6 +153,7 @@ export type Operation = {
   data: unknown;
   operationId: string;
   userId: string;
+  branchId?: string;
 };
 export const categories = [
   "Embalagens",
@@ -125,11 +166,40 @@ export const categories = [
   "Descartáveis",
 ];
 export const units = ["un", "kg", "g", "L", "ml", "cx", "pct"];
+const measurementUnits: Record<string, { family: "mass" | "volume"; factor: number }> = {
+  g: { family: "mass", factor: 1 },
+  kg: { family: "mass", factor: 1000 },
+  ml: { family: "volume", factor: 1 },
+  L: { family: "volume", factor: 1000 },
+};
+export const purchaseUnits = (stockUnit: string) =>
+  stockUnit === "g" || stockUnit === "kg"
+    ? ["kg", "g"]
+    : stockUnit === "ml" || stockUnit === "L"
+      ? ["L", "ml"]
+      : [stockUnit];
+export const preferredPurchaseUnit = (stockUnit: string) => purchaseUnits(stockUnit)[0];
+export const convertQuantity = (quantity: number, from: string, to: string) => {
+  if (from === to) return quantity;
+  const source = measurementUnits[from], target = measurementUnits[to];
+  if (!source || !target || source.family !== target.family)
+    throw new Error(`Não é possível converter ${from} para ${to}.`);
+  return quantity * source.factor / target.factor;
+};
+export const convertUnitPrice = (priceCents: number, from: string, to: string) =>
+  priceCents / convertQuantity(1, from, to);
+export const historyInUnit = (history: Price[], stockUnit: string, targetUnit: string) =>
+  history.map((price) => ({
+    ...price,
+    unit_price_cents: convertUnitPrice(price.unit_price_cents, price.unit || stockUnit, targetUnit),
+    unit: targetUnit,
+  }));
 export const roleNames: Record<Role, string> = {
   ADM_MASTER: "ADM Master",
   ADM: "Administrador",
   OPERADOR: "Operador",
   COMPRADOR: "Comprador",
+  NUTRICIONISTA: "Nutricionista",
 };
 export const money = (v: number) =>
   new Intl.NumberFormat("pt-BR", { style: "currency", currency: "BRL" }).format(
@@ -165,6 +235,7 @@ export const minimum = (history: Price[]) =>
   );
 export const forms = {
   text: z.string().trim().min(1, "Preencha os campos obrigatórios."),
+  reason: z.string().trim().min(1, "Informe o motivo da movimentação.").max(500, "O motivo pode ter até 500 caracteres."),
   quantity: z.coerce
     .number()
     .min(0, "Quantidade inválida.")
@@ -175,14 +246,18 @@ export const forms = {
     ),
   price: z.number().int().min(0).max(100000000),
 };
-export async function api<T>(url: string, body?: unknown): Promise<T> {
+export async function api<T>(url: string, body?: unknown, branchId?: string): Promise<T> {
+  const selectedBranch = branchId ?? read<string>("branch_id", "");
+  const headers: Record<string, string> = {};
+  if (selectedBranch) headers["X-Branch-ID"] = selectedBranch;
+  if (body !== undefined) headers["Content-Type"] = "application/json";
   const r = await fetch(
     `/api/${url}`,
     body === undefined
-      ? {}
+      ? { headers }
       : {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers,
           body: JSON.stringify(body),
         },
   );

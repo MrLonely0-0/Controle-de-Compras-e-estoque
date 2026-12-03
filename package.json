@@ -4,7 +4,7 @@
   "description": "Gestão de compras e estoque para a operação Nordeschina Delivery",
   "main": "desktop/main.cjs",
   "scripts": {
-    "test": "node --test tests/api.test.mjs",
+    "test": "node --test tests/api.test.mjs tests/import.test.mjs",
     "dev": "concurrently -k \"node server/app.mjs\" \"vite --host 0.0.0.0\"",
     "build": "tsc --noEmit && vite build",
     "start": "NODE_ENV=production node --env-file-if-exists=.env server/app.mjs",
@@ -54,6 +54,21 @@
     "@types/node": "^26.6.6",
     "electron": "^45.4.1",
     "electron-builder": "^26.18.0"
+  },
+  "overrides": {
+    "@electron/universal": {
+      "minimatch": "^11.0.10"
+    },
+    "app-builder-lib": {
+      "minimatch": "^11.0.10",
+      "tar": "^8.0.2"
+    },
+    "node-gyp": {
+      "tar": "^8.0.2"
+    }
+  },
+  "engines": {
+    "node": ">=22.12.0"
   },
   "private": true
 }
