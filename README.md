@@ -36,7 +36,7 @@ npm run bootstrap
 npm start
 ```
 
-O schema em `server/schema.sql` é aplicado automaticamente. Remova `MASTER_PASSWORD` do ambiente depois do bootstrap. Em produção não há login automático nem seed automático; o servidor exige `DATABASE_URL`.
+O schema e as migrações em `server/schema.sql` são aplicados automaticamente no boot. Para pré-aplicar pelo Neon SQL Editor, envie o arquivo completo `server/schema.sql` (idempotente); faça backup e valide primeiro em homologação. Remova `MASTER_PASSWORD` do ambiente depois do bootstrap. Em produção não há login automático nem seed automático; o servidor exige `DATABASE_URL`.
 
 4. Publique em **HTTPS** com um proxy reverso que preserve o `Host` e não faça buffering do endpoint SSE `/api/events`. Não exponha a porta do Node diretamente. Configure `TRUST_PROXY=1` apenas se houver exatamente um proxy confiável entre o navegador e a API. Exemplo para Caddy, substituindo o domínio pelo da operação:
 
@@ -48,7 +48,18 @@ estoque.seudominio.com.br {
 }
 ```
 
-5. Crie as contas individuais em **Usuários e acesso** e teste os quatro perfis com usuários reais antes da liberação. Configure backups PostgreSQL, teste restauração e monitore erros HTTP, conexões ao banco e espaço em disco. A versão atual é **para uma operação**, sem isolamento entre restaurantes nem recuperação de senha por e-mail. O Master redefine senhas pela interface.
+5. Em **Filiais e matriz**, crie a matriz ativa da operação. Se já havia dados no banco, a área **Dados antigos sem filial** permite atribuí-los de forma transacional a essa unidade; revise a filial de destino e conclua a transferência antes de carregar novos dados. Em **Usuários e acesso**, vincule cada conta não-Master a uma ou mais filiais ativas e teste os perfis em mais de uma unidade. Configure backups PostgreSQL, teste restauração e monitore erros HTTP, conexões ao banco e espaço em disco. Os dados operacionais são isolados entre filiais dentro desta instalação; isso não é isolamento entre empresas/restaurantes distintos. Não há recuperação de senha por e-mail; o Master redefine senhas pela interface.
+
+#### Ordem do SQL de produção/homologação
+
+1. Faça um backup verificável e restaure-o em homologação. **Não execute na produção antes de testar a restauração e validar o deploy.**
+2. Aplique o arquivo completo `server/schema.sql` no SQL Editor do Neon (ou deixe a nova versão da API aplicá-lo no primeiro boot). Ele cria/atualiza tabelas, restrições e políticas de segurança; os registros antigos ficam preservados com `branch_id = NULL`, sem atribuição presumida.
+3. Publique o backend e frontend desta versão. Entre como ADM Master e crie em **Filiais e matriz** uma única **Matriz ativa** com o nome confirmado pela operação. Não crie dados novos antes de concluir a transferência, se houver registros antigos.
+4. Se o banco já tinha dados, em **Filiais e matriz** escolha a matriz de destino e clique **Atribuir dados operacionais antigos**. A operação transfere estoques, fichas, solicitações, compras, locais, vendas e auditoria operacional em uma transação, preserva seus vínculos e faz rollback em caso de conflito. Eventos globais de usuários, cadastros, filiais e regras ficam sem filial e visíveis apenas ao ADM Master. Prefira uma matriz vazia; não divida automaticamente um legado entre filiais.
+5. Vincule usuários e cadastros pendentes às filiais em **Usuários e acesso**. Um usuário comum sem associação não recebe dados nem pode operar; o ADM Master pode alternar entre as unidades.
+6. Só então, se for carregar as fichas revisadas, use o script operacional fornecido separadamente. Ele exige exatamente uma matriz ativa; não o execute novamente para popular filiais diferentes. Valide códigos, produtos e resultados em homologação antes de qualquer execução em produção. O arquivo de carga contém dados operacionais e é mantido fora deste repositório.
+
+A migração de schema é idempotente. A atribuição do legado é uma ação explícita da interface, e a carga de fichas é separada da migração: não as misture nem cole a carga antes do schema, do deploy e da criação da matriz.
 
 Para popular um ambiente descartável com os exemplos, configure **outro** `DATABASE_URL`, defina `SEED_PASSWORD` (mín. 12 caracteres) e execute `npm run seed`. Use o seed somente em banco vazio; ele não sobrescreve uma operação existente.
 
@@ -72,11 +83,12 @@ O `.exe` fica em `release/`. Para testar a janela sem empacotar, mantenha a vari
 
 ## Rotinas
 
-- **Estoque:** filtre por categoria e situação. O menu `…` permite solicitar compra, informar saldo físico ou registrar baixa. A contagem física atualiza o saldo e solicita `max(0, ideal − restante)`. O limiar de reposição automática é `saldo < mínimo`, sem duplicar uma requisição aberta para o mesmo insumo.
+- **Filiais e matriz:** `Filiais e matriz` está visível no menu para facilitar a descoberta. Cada usuário vê somente as unidades vinculadas à própria conta; a tela é somente leitura para perfis comuns. Somente o ADM Master pode criar/editar unidades, gerenciar vínculos e migrar dados legados. O seletor no topo define a unidade ativa. Operação, configurações, vendas, compras, fichas, locais, preços e auditoria ficam isolados por filial; o ADM Master pode alternar entre elas. A marca (nome, logo HTTPS e cor), regras operacionais e membros são configurados por unidade. Filiais não recebem cópia automática dos cadastros da matriz. Alterações offline guardam também o ID da filial de origem e não mudam de destino se o usuário alternar de unidade.
+- **Estoque:** filtre por categoria e situação. O menu `…` permite solicitar compra, informar saldo físico ou registrar baixa. Antes de confirmar uma baixa, confira o saldo projetado; o servidor bloqueia saldo negativo sob trava de linha e informa o disponível atual. Motivo é obrigatório. Baixas manuais, vendas, compras, contagens, importações e ajustes de saldo geram um movimento append-only com operador, data, motivo e saldo antes/depois, visível na tela Estoque (últimos 100) e exportável em CSV. Ajustes de saldo inicial/edição também exigem justificativa. A contagem física atualiza o saldo e solicita `max(0, ideal − restante)`. O limiar de reposição automática é `saldo < mínimo`, sem duplicar uma requisição aberta para o mesmo insumo. Registros históricos anteriores ao livro de movimentos continuam disponíveis na auditoria; o ledger registra a partir desta versão.
 - **Modo Rua:** escolha o estabelecimento, reserve itens e informe quantidade e preço unitário ou total. O outro campo é calculado em centavos; quando o total é informado, ele prevalece e o unitário exibido é arredondado. Ao finalizar, marque os itens efetivamente comprados e informe desconto/taxa. Os itens marcados dão entrada no estoque; os demais permanecem no carrinho. O servidor grava compra, histórico, auditoria e estoque na mesma transação.
 - **Comparador:** o ranking usa o menor, último e médio preço por local/insumo. O local único só é recomendado se tiver referência para todos os itens pendentes com quantidade positiva. A divisão usa o menor preço histórico por insumo e indica lacunas de cobertura. São estimativas, não preços vigentes nem garantia de disponibilidade.
 - **Consumer:** em **Fichas técnicas**, associe o código de venda aos insumos. Em **Saída de pedidos**, selecione um ou mais canais do mesmo lote e confira a prévia. A confirmação recalcula no servidor e rejeita estoque insuficiente; um identificador informado é verificado contra os canais sobrepostos. Não lance as mesmas vendas novamente como lote de outro canal. Sem identificador externo não é possível detectar duplicatas lançadas novamente. É possível registrar uma saída direta de insumo sem ficha técnica.
-- **Auditoria:** o Master vê todos os eventos; o ADM não vê eventos do Master. A trilha guarda o antes/depois no banco e bloqueia atualizações, exclusões e truncamento por trigger. Como sempre, restrinja acesso de administração ao banco e inclua a trilha nos backups. Itens com referências históricas não podem ser excluídos; inative-os para preservar a integridade.
+- **Auditoria:** o Master vê os eventos da filial selecionada e eventos globais de usuários, cadastros, filiais e regras; o ADM não vê eventos do Master. Alterne a filial para consultar outra unidade. A trilha guarda o antes/depois no banco e bloqueia atualizações, exclusões e truncamento por trigger; somente os registros de auditoria operacional sem filial são transferidos junto com o legado. Como sempre, restrinja acesso de administração ao banco e inclua a trilha nos backups. Itens com referências históricas não podem ser excluídos; inative-os para preservar a integridade.
 
 ### Formatos aceitos para importação
 
@@ -126,7 +138,7 @@ Alternativa: **Railway** com serviço Node e PostgreSQL na mesma rede privada. C
 
 ### Cadastro e aprovação
 
-No login web ou Windows, selecione **Não tenho conta · Solicitar acesso**. Até a aprovação, não é criada uma conta ativa. Em **Usuários e acesso → Solicitações de acesso**, o ADM Master pode recusar ou aprovar como **Operador**, **Comprador** ou **Administrador**. As permissões e restrições do perfil escolhido são aplicadas pelo servidor no primeiro login. A revisão não concede ADM Master. Não há e-mail automático nem verificação de propriedade do endereço: confirme a identidade do solicitante por um canal interno antes de aprovar.
+No login web ou Windows, selecione **Não tenho conta · Solicitar acesso**. Até a aprovação, não é criada uma conta ativa. Em **Usuários e acesso → Solicitações de acesso**, o ADM Master pode recusar ou aprovar como **Operador**, **Comprador**, **Administrador** ou **Nutricionista**. O perfil Nutricionista gerencia fichas técnicas, sem permissões de estoque, compras ou catálogo. As permissões e restrições do perfil escolhido são aplicadas pelo servidor no primeiro login. A revisão não concede ADM Master. Não há e-mail automático nem verificação de propriedade do endereço: confirme a identidade do solicitante por um canal interno antes de aprovar.
 
 ### Gerar e baixar o instalador
 
@@ -136,7 +148,7 @@ No GitHub, após o workflow estar na branch padrão, abra **Actions → Build Wi
 
 ### Exclusão de contas
 
-Em **Usuários e acesso**, o ADM Master pode excluir uma conta da lista. A exclusão é lógica: desativa o acesso e encerra as sessões, mas preserva compras, solicitações e auditoria. Não é possível excluir a própria conta; o e-mail de uma conta excluída permanece reservado. Este recurso não implementa isolamento por filiais.
+Em **Usuários e acesso**, o ADM Master pode excluir uma conta da lista. A exclusão é lógica: desativa o acesso e encerra as sessões, mas preserva compras, solicitações e auditoria. Não é possível excluir a própria conta; o e-mail de uma conta excluída permanece reservado. Cada usuário não-Master precisa estar associado a ao menos uma filial ativa; remova ou altere associações em **Usuários e acesso** antes de desativar uma unidade.
 
 ### Download e aviso de atualização para Windows
 
@@ -173,6 +185,14 @@ Em Minha conta, a aparência clara/escura é salva somente neste dispositivo. O 
 
 Na área **Fichas técnicas**, o catálogo permite criar e editar produtos e combos, seus códigos PDV e preços. A exclusão é lógica e preserva histórico; produtos em combos ativos devem ser removidos dessas opções antes da exclusão. O preço de cada opção do combo é independente do preço base. As opções são apenas alternativas cadastradas: o lançamento de vendas ainda **não seleciona nem baixa automaticamente** componentes de combos.
 
-A ficha técnica é vinculada ao catálogo pelo código PDV. Alterar o código pelo catálogo também atualiza a ficha vinculada. Fichas importadas como **revisão obrigatória** não podem ser usadas para baixa enquanto o administrador não conferir código, insumos, unidades e quantidades e marcar a confirmação na edição. Códigos iniciados por `PENDENTE:` devem ser substituídos antes da aprovação. A mudança da unidade de um insumo não converte automaticamente as quantidades nas fichas: revise-as novamente.
+A ficha técnica é vinculada ao catálogo pelo código PDV. Alterar o código pelo catálogo também atualiza a ficha vinculada. Fichas importadas como **revisão obrigatória** não podem ser usadas para baixa enquanto um ADM ou nutricionista não conferir código, insumos, unidades e quantidades e marcar a confirmação na edição. Códigos iniciados por `PENDENTE:` devem ser substituídos antes da aprovação. A mudança da unidade de um insumo não converte automaticamente as quantidades nas fichas: revise-as novamente.
 
-A carga fornecida separadamente depende da implantação desta versão e de suas migrações, deve ser testada em homologação após backup e preserva os registros já existentes; ela não substitui dados existentes nem ajusta saldos. Verifique os conflitos e registros omitidos antes de usar em produção. Unidades sugeridas, relações por nome e preços do arquivo não são garantia de correspondência real. As fichas permanecem bloqueadas até conferência; não aprove em lote sem checar cada uma. Como antes, não há separação por filiais.
+A carga de fichas técnicas revisadas é um artefato operacional entregue separadamente e fica intencionalmente fora deste repositório por conter receitas e custos. Aplique somente após validar o schema, criar a matriz, realizar backup e testar em homologação. Ela preserva dados existentes, não altera saldos e exige conferência dos códigos, unidades e ingredientes antes de aprovar fichas. A carga deve ser destinada a uma única matriz ativa; outras filiais não recebem cópias automáticas.
+
+### Acesso de nutricionista e custos de fichas
+
+O Master pode criar ou aprovar um usuário com perfil **Nutricionista**. Esse perfil pode criar, editar e excluir logicamente fichas técnicas e consultar nome/unidade dos ingredientes, sem ver saldos do estoque, lista de compras ou preços do catálogo; não pode alterar catálogo, registrar compras, solicitar itens ou baixar estoque. Na tela, selecione um produto do catálogo para preencher nome e código PDV, adicione os ingredientes/quantidades e informe custo adicional, rendimento e preço de venda quando conhecidos. O sistema calcula custo total, custo unitário, lucro e margem sobre o preço de venda quando os dados necessários estão completos. Esse rótulo explicita a fórmula usada no app; a planilha chama um campo de “% Lucro” e mostra 200% no exemplo, mas sua fórmula não foi confirmada, então o número do app não deve ser tratado como reprodução desse campo. Os custos inseridos manualmente não acompanham automaticamente mudanças nos preços de compra. A lista pode ser pesquisada e baixada em CSV com os ingredientes e os resumos de custo.
+
+### Conversão de unidade em compras
+
+Ao montar uma compra, insumos cadastrados em `g` ou `kg` podem ser comprados em `kg` ou `g`; os cadastrados em `ml` ou `L` podem ser comprados em `L` ou `ml`. O formulário prefere `kg` e `L`, converte a quantidade para a unidade cadastrada no saldo e registra no histórico a quantidade, unidade e preço da compra. Essa conversão vale para compras e comparações de preço; fichas técnicas continuam usando a unidade cadastrada no estoque.

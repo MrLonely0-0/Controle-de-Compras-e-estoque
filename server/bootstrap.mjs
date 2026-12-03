@@ -26,6 +26,7 @@ try {
       "INSERT INTO users(id,name,email,password_hash,role) VALUES($1,$2,$3,$4,'ADM_MASTER')",
       [userId, input.name, email, hash(input.password)],
     );
+    await c.query("SELECT set_config('app.user_role','ADM_MASTER',true),set_config('app.user_id',$1,true),set_config('app.branch_id','__unassigned__',true),set_config('app.allow_master_audit','on',true)",[userId]);
     await c.query(
       "INSERT INTO audit_logs(id,user_id,user_name,user_role,action,entity_type,entity_id,entity_name,new_data,device_type) VALUES($1,$2,$3,'ADM_MASTER','CREATE','users',$2,$3,$4,'DESKTOP')",
       [

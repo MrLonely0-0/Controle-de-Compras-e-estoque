@@ -33,9 +33,10 @@ import {
   BarChart3,
   ShieldCheck,
   FileDown,
+  Building2,
 } from "lucide-react";
 import { api, read, store, roleNames, status, num } from "./model";
-import type { State, Operation, Item, Role } from "./model";
+import type { State, Operation, Item, Role, Branch } from "./model";
 import { Button, Badge, CategoryIcon, Empty, Field, Modal } from "./ui";
 import {
   ItemForm,
@@ -43,6 +44,7 @@ import {
   StockImport,
   SecurityPanel,
   StockAction,
+  StockMovements,
   Cart,
   Prices,
   Locations,
@@ -52,6 +54,7 @@ import {
   UsersView,
   RegistrationReview,
   SettingsForm,
+  BranchesView,
 } from "./modules";
 import type { Command } from "./modules";
 import "./style.css";
@@ -73,13 +76,14 @@ function DesktopDownload() {
 const manager: Role[] = ["ADM_MASTER", "ADM"];
 const buyer: Role[] = [...manager, "COMPRADOR"];
 const stock: Role[] = [...manager, "OPERADOR"];
+const operationalUsers: Role[] = [...stock, "COMPRADOR"];
 const nav = [
   {
     group: "OPERAÇÃO",
     links: [
-      ["home", "Visão geral", LayoutDashboard, []],
+      ["home", "Visão geral", LayoutDashboard, operationalUsers],
       ["inventory", "Estoque", Package, stock],
-      ["shopping", "Lista de compras", ShoppingCart, []],
+      ["shopping", "Lista de compras", ShoppingCart, operationalUsers],
       ["sales", "Saída de pedidos", FileDown, stock],
     ],
   },
@@ -88,7 +92,7 @@ const nav = [
     links: [
       ["prices", "Comparador de preços", ChartNoAxesCombined, buyer],
       ["locations", "Locais e fornecedores", MapPin, buyer],
-      ["recipes", "Fichas técnicas", Utensils, manager],
+      ["recipes", "Fichas técnicas", Utensils, [...manager, "NUTRICIONISTA"]],
     ],
   },
   {
@@ -97,6 +101,7 @@ const nav = [
       ["audit", "Log de auditoria", ShieldCheck, manager],
       ["security", "Segurança", ShieldCheck, ["ADM_MASTER"]],
       ["users", "Usuários e acesso", Users, ["ADM_MASTER"]],
+      ["branches", "Filiais e matriz", Building2, []],
     ],
   },
 ] as const;
@@ -324,7 +329,11 @@ function App() {
   useEffect(() => {
     void window.estoqueDesktop?.version().then(setDesktopVersion).catch(() => {});
   }, []);
-  const [data, setData] = useState<State | null>(() => read("state", null));
+  const [data, setData] = useState<State | null>(() => {
+    const cached = read<State | null>("state", null);
+    return cached && Array.isArray(cached.branches) ? cached : null;
+  });
+  const [branchId, setBranchId] = useState(() => read<string>("branch_id", ""));
   const [loading, setLoading] = useState(!data),
     [startupError, setStartupError] = useState(""),
     [registering, setRegistering] = useState(false),
@@ -345,6 +354,9 @@ function App() {
     toastTimer = useRef(0),
     refreshSequence = useRef(0);
   const userId = data?.user.id;
+  useEffect(() => {
+    document.documentElement.style.setProperty("--accent", data?.active_branch?.brand_color || "#c24b16");
+  }, [data?.active_branch?.brand_color]);
   const note = (msg: string) => {
     setToast(msg);
     clearTimeout(toastTimer.current);
@@ -352,7 +364,15 @@ function App() {
   };
   const refresh = useCallback(async () => {
     const sequence = ++refreshSequence.current;
-    const v = await api<State>("state");
+    let v = await api<State>("state");
+    const onlyActiveBranch = v.branches.filter(branch => branch.active);
+    const resolved = v.active_branch?.id || (v.branch_read_only && v.user.role === "ADM_MASTER" && v.has_unassigned_data ? "__unassigned__" : v.branch_read_only && v.user.role === "ADM_MASTER" && onlyActiveBranch.length === 1 ? onlyActiveBranch[0].id : v.branch_read_only && v.user.role === "ADM_MASTER" ? "__unassigned__" : "");
+    const previous = read<string>("branch_id", "");
+    if (resolved && resolved !== previous) {
+      store("branch_id", resolved);
+      setBranchId(resolved);
+      v = await api<State>("state");
+    }
     if (sequence === refreshSequence.current) {
       setData(v);
       store("state", { ...v, audit: [], users: [], registrations: [] });
@@ -372,7 +392,7 @@ function App() {
           await api(`commands/${o.type}`, {
             data: o.data,
             operationId: o.operationId,
-          });
+          }, o.branchId);
           queueRef.current = queueRef.current.filter(
             (x) => x.operationId !== o.operationId,
           );
@@ -478,13 +498,14 @@ function App() {
       data: payload,
       operationId: crypto.randomUUID(),
       userId: data.user.id,
+      branchId: data.active_branch?.id || (data.branch_read_only ? "__unassigned__" : branchId),
     };
     try {
       if (!navigator.onLine) throw new TypeError();
       await api(`commands/${type}`, {
         data: payload,
         operationId: o.operationId,
-      });
+      }, o.branchId);
       try {
         await refresh();
         note(type === "deduct" || type === "sale" ? "Baixa confirmada no servidor; saldo atualizado." : "Alteração salva com sucesso.");
@@ -671,6 +692,25 @@ function App() {
   );
   const current = links.find((l) => l[0] === page) || links[0];
   const view = current[0];
+  const canUseBranch = !data.branch_required && !data.branch_read_only;
+  const branchOptions = data.branches || [];
+  const selectedBranchValue = branchId === "__unassigned__" && !data.has_unassigned_data ? (data.active_branch?.id || "") : branchId || (data.unassigned_selected && me.role === "ADM_MASTER" ? "__unassigned__" : data.active_branch?.id || "");
+  const chooseBranch = (next: string) => {
+    const previousId = branchId;
+    const previousData = data;
+    store("branch_id", next);
+    setBranchId(next);
+    setData(null);
+    localStorage.removeItem("state");
+    setLoading(true);
+    setStartupError("");
+    void refresh().catch(e => {
+      store("branch_id", previousId);
+      setBranchId(previousId);
+      setData(previousData);
+      note(`Não foi possível alternar a filial: ${(e as Error).message}`);
+    }).finally(() => setLoading(false));
+  };
   const pending = data.requests.filter((r) => r.status === "PENDING");
   const low = data.items.filter(
     (i) => i.active && Number(i.current_stock) < Number(i.min_stock),
@@ -695,6 +735,7 @@ function App() {
     audit: "Consulte o histórico de alterações da operação.",
     security: "Acompanhe indicadores e eventos de acesso.",
     users: "Gerencie contas, perfis e permissões de acesso.",
+    branches: me.role === "ADM_MASTER" ? "Configure matriz, filiais, acesso da equipe e migração dos dados antigos." : "Consulte as unidades vinculadas à sua conta; alterações são restritas ao ADM Master.",
   };
   const logout = async () => {
     try {
@@ -711,7 +752,7 @@ function App() {
     <div className="shell">
       <aside className={`sidebar ${side ? "open" : ""}`}>
         <div className="brand-area">
-          <Brand />
+          <Brand branch={data.active_branch} />
           <Button
             kind="icon"
             className="close-side"
@@ -726,8 +767,8 @@ function App() {
             <Store size={18} />
           </span>
           <div>
-            <strong>Nordeschina Delivery</strong>
-            <small>Unidade Recife</small>
+            <strong>{data.active_branch?.name || (data.unassigned_selected ? "Dados antigos" : "Selecione uma filial")}</strong>
+            <small>{data.active_branch?.kind === "MATRIZ" ? "Matriz" : data.active_branch ? "Unidade operacional" : "Operação de cozinha"}</small>
           </div>
         </div>
         <nav>
@@ -791,6 +832,14 @@ function App() {
             <strong>{current[1]}</strong>
           </div>
           <div className="top-tools">
+            {(me.role === "ADM_MASTER" || branchOptions.length > 1 || data.branch_required) && <label className="branch-switcher" aria-label="Filial ativa">
+              <Store size={16} />
+              <select aria-label="Selecionar filial" value={selectedBranchValue} onChange={e => chooseBranch(e.target.value)}>
+                <option value="">Selecione uma filial</option>
+                {branchOptions.filter(branch => branch.active || branch.id === data.active_branch?.id).map(branch => <option key={branch.id} value={branch.id} disabled={!branch.active}>{branch.name}{branch.kind === "MATRIZ" ? " · Matriz" : ""}{!branch.active ? " · Inativa" : ""}</option>)}
+                {me.role === "ADM_MASTER" && data.has_unassigned_data && <option value="__unassigned__">Dados antigos sem filial · leitura</option>}
+              </select>
+            </label>}
             <span className={`live ${!live ? "disconnected" : ""}`}>
               <i />
               {live ? "Em tempo real" : online ? "Reconectando" : "Offline"}
@@ -842,7 +891,7 @@ function App() {
                 <span />
                 {view === "home"
                   ? "PAINEL OPERACIONAL"
-                  : "NORDESCHINA DELIVERY"}
+                  : (data.active_branch?.name || "NORDESCHINA DELIVERY").toLocaleUpperCase("pt-BR")}
               </div>
               <h1>
                 {view === "home"
@@ -852,7 +901,7 @@ function App() {
               <p>{captions[view]}</p>
             </div>
             <div className="heading-actions">
-              {view === "home" && (
+              {canUseBranch && view === "home" && (
                 <span className="date-chip">
                   <CalendarDays size={16} />
                   {new Intl.DateTimeFormat("pt-BR", {
@@ -862,7 +911,7 @@ function App() {
                   }).format(new Date())}
                 </span>
               )}
-              {manager.includes(me.role) &&
+              {canUseBranch && manager.includes(me.role) &&
                 (view === "home" || view === "inventory") && (
                   <Button
                     kind="primary"
@@ -873,7 +922,14 @@ function App() {
                 )}
             </div>
           </div>
-          {(!online || queued.length > 0) && (
+          {!canUseBranch && view !== "branches" && view !== "users" && <section className="panel branch-warning">
+            <h2>{data.branch_required ? "Escolha sua filial" : "Visualização somente leitura"}</h2>
+            <p>{data.branch_required ? (me.role === "ADM_MASTER" ? "Selecione uma filial no topo. Se ainda não existe uma unidade, abra “Filiais e matriz” para criar a matriz." : "Sua conta ainda não está vinculada a uma filial ativa. Solicite ao ADM Master que configure seu acesso.") : data.has_unassigned_data ? "Estes registros ainda não foram atribuídos a uma filial. Abra “Filiais e matriz” para fazer a migração segura." : data.unassigned_selected ? "Não há dados sem filial para visualizar. Selecione uma unidade ativa no topo." : "A filial selecionada está inativa. Escolha uma unidade ativa para continuar."}</p>
+            {data.branch_read_only && data.has_unassigned_data && <small>{data.unassigned_count} registro(s) sem filial.</small>}
+            {me.role === "ADM_MASTER" && !data.branches.some(branch => branch.active) && <Button kind="primary" onClick={() => go("branches")}>Abrir Filiais e matriz</Button>}
+            {me.role === "ADM_MASTER" && data.has_unassigned_data && data.branches.some(branch => branch.active) && <Button onClick={() => go("branches")}>Revisar atribuição dos dados antigos</Button>}
+          </section>}
+          {canUseBranch && (!online || queued.length > 0) && (
             <div className="offline-banner">
               <WifiOff size={17} />
               <span>
@@ -1063,20 +1119,22 @@ function App() {
               </div>
             </>
           )}
-          {view === "inventory" && (
+          {canUseBranch && view === "inventory" && (
             <div className="stack">
               <Inventory items={data.items} categories={data.categories || []} role={me.role} onAction={setDialog} />
+              <StockMovements movements={data.movements || []} />
               {manager.includes(me.role) && <StockImport data={data} cmd={cmd} />}
               {manager.includes(me.role) && <CategoryManager categories={data.categories || []} cmd={cmd} />}
             </div>
           )}
-          {view === "shopping" && <Cart data={data} cmd={cmd} go={go} />}
-          {view === "prices" && <Prices data={data} />}
-          {view === "locations" && <Locations data={data} cmd={cmd} />}
-          {view === "sales" && <Sales data={data} cmd={cmd} />}
-          {view === "recipes" && <Recipes data={data} cmd={cmd} />}
-          {view === "audit" && <AuditView data={data} />}
-          {view === "security" && me.role === "ADM_MASTER" && <SecurityPanel />}
+          {canUseBranch && view === "shopping" && <Cart data={data} cmd={cmd} go={go} />}
+          {canUseBranch && view === "prices" && <Prices data={data} />}
+          {canUseBranch && view === "locations" && <Locations data={data} cmd={cmd} />}
+          {canUseBranch && view === "sales" && <Sales data={data} cmd={cmd} />}
+          {canUseBranch && view === "recipes" && <Recipes data={data} cmd={cmd} />}
+          {canUseBranch && view === "audit" && <AuditView data={data} />}
+          {canUseBranch && view === "security" && me.role === "ADM_MASTER" && <SecurityPanel />}
+          {view === "branches" && <BranchesView data={data} cmd={cmd} canManage={me.role === "ADM_MASTER"} />}
           {view === "users" && (
             <div className="stack">
               <RegistrationReview data={data} cmd={cmd} />
@@ -1132,7 +1190,7 @@ function App() {
             <span className="avatar">{initials}</span>
             <div>
               <strong>{me.name}</strong>
-              <small>{roleNames[me.role]} · Nordeschina Delivery</small>
+              <small>{roleNames[me.role]} · {data.active_branch?.name || "sem filial selecionada"}</small>
             </div>
           </div>
           <p className="muted">
@@ -1145,7 +1203,7 @@ function App() {
               <option value="light">Modo claro</option><option value="dark">Modo escuro</option>
             </select>
           </Field>
-          {me.role === "ADM_MASTER" && <SettingsForm data={data} cmd={cmd} />}
+          {me.role === "ADM_MASTER" && canUseBranch && <SettingsForm data={data} cmd={cmd} />}
           <Button onClick={logout}>
             <LogOut size={16} /> Sair da conta
           </Button>
@@ -1163,17 +1221,17 @@ function App() {
     </div>
   );
 }
-function Brand() {
+function Brand({ branch }: { branch?: Branch | null }) {
   return (
     <div className="brand">
-      <span>
-        <Package size={22} strokeWidth={2.1} />
+      <span style={{ background: branch?.brand_color || undefined }}>
+        {branch?.logo_url ? <img src={branch.logo_url} alt="" /> : <Package size={22} strokeWidth={2.1} />}
       </span>
       <div>
         <strong>
           Estoque<span> & </span>Compras
         </strong>
-        <small>GESTÃO OPERACIONAL</small>
+        <small>{branch?.name || "GESTÃO OPERACIONAL"}</small>
       </div>
     </div>
   );

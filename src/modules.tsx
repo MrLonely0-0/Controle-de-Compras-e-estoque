@@ -10,6 +10,7 @@ import {
   Package,
   TrendingDown,
   FileUp,
+  Download,
   Pencil,
   ReceiptText,
   Search,
@@ -23,6 +24,11 @@ import {
   date,
   minimum,
   readMoney,
+  historyInUnit,
+  purchaseUnits,
+  preferredPurchaseUnit,
+  convertQuantity,
+  convertUnitPrice,
   forms,
   read,
   store,
@@ -37,6 +43,8 @@ import type {
   CatalogProduct,
   User,
   Price,
+  Branch,
+  StockMovement,
 } from "./model";
 import { Badge, Button, CategoryIcon, Empty, Field, Modal } from "./ui";
 export type Command = (type: string, data: unknown) => Promise<boolean>;
@@ -71,12 +79,14 @@ function Form({
   label = "Salvar",
   close,
   extra,
+  submitDisabled = false,
 }: {
   children: ReactNode;
   save: (f: FormData) => Promise<void>;
   label?: string;
   close?: () => void;
   extra?: ReactNode;
+  submitDisabled?: boolean;
 }) {
   const [error, setError] = useState(""),
     [busy, setBusy] = useState(false);
@@ -99,7 +109,7 @@ function Form({
       <div className="form-actions">
         {extra}
         {close && <Button onClick={close}>Cancelar</Button>}
-        <Button type="submit" kind="primary" disabled={busy}>
+        <Button type="submit" kind="primary" disabled={busy || submitDisabled}>
           {busy ? "Salvando…" : label}
         </Button>
       </div>
@@ -261,6 +271,64 @@ export function CategoryManager({ categories, cmd }: { categories: string[]; cmd
     </div>)}</div>
   </section>;
 }
+const movementLabels: Record<StockMovement["movement_type"], string> = {
+  INITIAL: "Saldo inicial",
+  MANUAL_ADJUSTMENT: "Ajuste manual",
+  MANUAL_DEDUCTION: "Baixa manual",
+  SALE_DEDUCTION: "Baixa por venda",
+  PURCHASE_IN: "Entrada de compra",
+  STOCK_COUNT: "Contagem física",
+  IMPORT_IN: "Entrada por planilha",
+};
+function exportStockMovements(movements: StockMovement[]) {
+  const safe = (value: string | number | null | undefined) => {
+    let text = String(value ?? "");
+    if (/^[\s\u0000-\u001f]*[=+@-]/.test(text)) text = "'" + text;
+    return `"${text.replace(/"/g, '""')}"`;
+  };
+  const rows = [["Data", "Insumo", "Tipo", "Variação", "Saldo anterior", "Saldo posterior", "Unidade", "Responsável", "Perfil", "Motivo", "Operação"]];
+  for (const movement of movements) rows.push([
+    date(movement.created_at), movement.item_name, movementLabels[movement.movement_type],
+    num(movement.quantity), num(movement.stock_before), num(movement.stock_after), movement.unit,
+    movement.user_name, roleNames[movement.user_role], movement.reason, movement.operation_id,
+  ]);
+  const blob = new Blob(["\ufeff" + rows.map(row => row.map(safe).join(";")).join("\r\n")], { type: "text/csv;charset=utf-8" });
+  const url = URL.createObjectURL(blob), link = document.createElement("a");
+  link.href = url; link.download = `movimentacoes-estoque-${new Date().toISOString().slice(0,10)}.csv`; link.click(); URL.revokeObjectURL(url);
+}
+export function StockMovements({ movements = [] }: { movements?: StockMovement[] }) {
+  const [search, setSearch] = useState("");
+  const [type, setType] = useState("");
+  const filtered = movements.filter(movement => {
+    const text = `${movement.item_name} ${movement.reason} ${movement.user_name} ${movement.operation_id}`.toLocaleLowerCase("pt-BR");
+    return (!search || text.includes(search.trim().toLocaleLowerCase("pt-BR"))) && (!type || movement.movement_type === type);
+  });
+  return <section className="panel">
+    <div className="panel-header">
+      <div><h2>Movimentações de estoque</h2><p>Livro de movimentos imutável · últimas {movements.length} movimentações desta filial</p></div>
+      <Button onClick={() => exportStockMovements(filtered)} disabled={!filtered.length}><Download size={17}/> Exportar CSV</Button>
+    </div>
+    <div className="table-controls">
+      <label className="search"><Search size={17}/><input aria-label="Buscar movimentações" placeholder="Buscar insumo, motivo ou responsável…" value={search} onChange={event => setSearch(event.target.value)}/></label>
+      <label className="select-icon"><select aria-label="Filtrar tipo de movimentação" value={type} onChange={event => setType(event.target.value)}>
+        <option value="">Todos os movimentos</option>
+        {Object.entries(movementLabels).map(([key,label]) => <option key={key} value={key}>{label}</option>)}
+      </select></label>
+    </div>
+    <div className="table-wrap"><table>
+      <thead><tr><th>Data</th><th>Insumo / movimento</th><th>Variação</th><th>Saldo antes → depois</th><th>Responsável</th><th>Motivo</th></tr></thead>
+      <tbody>{filtered.map(movement => <tr key={movement.id}>
+        <td>{date(movement.created_at)}</td>
+        <td><strong>{movement.item_name}</strong><small>{movementLabels[movement.movement_type]}</small></td>
+        <td><Badge tone={Number(movement.quantity) > 0 ? "green" : "red"}>{Number(movement.quantity) > 0 ? "+" : "−"}{num(Math.abs(Number(movement.quantity)))} {movement.unit}</Badge></td>
+        <td>{num(movement.stock_before)} → <strong>{num(movement.stock_after)} {movement.unit}</strong></td>
+        <td><strong>{movement.user_name}</strong><small>{roleNames[movement.user_role]}</small></td>
+        <td title={`Operação ${movement.operation_id}`}>{movement.reason}</td>
+      </tr>)}</tbody>
+    </table></div>
+    {!filtered.length && <Empty>{movements.length ? "Nenhuma movimentação corresponde ao filtro." : "Ainda não há movimentos registrados nesta filial. O histórico passa a registrar entradas, contagens e baixas a partir desta versão."}</Empty>}
+  </section>;
+}
 export function ItemForm({
   item,
   master,
@@ -275,6 +343,10 @@ export function ItemForm({
   close: () => void;
 }) {
   const [error, setError] = useState("");
+  const [current, setCurrent] = useState(String(item?.current_stock ?? 0));
+  const [stockReason, setStockReason] = useState("");
+  const stockChanged = Number(current) !== Number(item?.current_stock ?? 0);
+  const needsStockReason = stockChanged || (!item && Number(current) > 0);
   return (
     <Modal title={item ? "Editar insumo" : "Novo insumo"} onClose={close}>
       <Form
@@ -289,6 +361,7 @@ export function ItemForm({
               category: str(f, "category"),
               unit: str(f, "unit"),
               current: qty(f, "current"),
+              stockReason: str(f, "stockReason"),
               min: qty(f, "min"),
               ideal: qty(f, "ideal"),
               mode: str(f, "mode"),
@@ -343,7 +416,7 @@ export function ItemForm({
         </div>
         <div className="form-grid thirds">
           <Field label="Saldo atual">
-            <QtyInput name="current" value={item?.current_stock ?? 0} />
+            <input name="current" type="number" min="0" max="1000000" step="0.001" inputMode="decimal" value={current} onChange={event => setCurrent(event.target.value)} required />
           </Field>
           <Field label="Estoque mínimo">
             <QtyInput name="min" value={item?.min_stock ?? 0} />
@@ -352,6 +425,9 @@ export function ItemForm({
             <QtyInput name="ideal" value={item?.ideal_stock ?? 0} />
           </Field>
         </div>
+        {needsStockReason && <Field label={item ? "Motivo do ajuste de saldo" : "Motivo do saldo inicial"}>
+          <textarea name="stockReason" value={stockReason} onChange={event => setStockReason(event.target.value)} maxLength={500} required placeholder="Ex.: contagem física, correção de inventário ou saldo de abertura" />
+        </Field>}
         <Field label="Regra de baixa">
           <select name="mode" defaultValue={item?.deduction_mode || "MANUAL"}>
             <option value="MANUAL">Manual</option>
@@ -383,6 +459,15 @@ export function StockAction({
   close: () => void;
 }) {
   const [remaining, setRemaining] = useState(item.current_stock);
+  const [quantity, setQuantity] = useState("");
+  const currentStock = Number(item.current_stock);
+  const deductionQuantity = Number(quantity);
+  const deductionValid = Number.isFinite(deductionQuantity)
+    && deductionQuantity > 0
+    && deductionQuantity <= currentStock
+    && deductionQuantity <= 1000000
+    && Math.abs(deductionQuantity * 1000 - Math.round(deductionQuantity * 1000)) < 0.00001;
+  const projectedStock = deductionValid ? Math.max(0, currentStock - deductionQuantity) : currentStock;
   return (
     <Modal
       title={
@@ -406,6 +491,7 @@ export function StockAction({
       <Form
         close={close}
         label={type === "deduct" ? "Confirmar baixa" : "Enviar para compras"}
+        submitDisabled={type === "deduct" && !deductionValid}
         save={async (f) => {
           if (
             await cmd(
@@ -414,7 +500,7 @@ export function StockAction({
                 ? {
                     itemId: item.id,
                     quantity: qty(f, "quantity"),
-                    notes: forms.text.parse(str(f, "notes")),
+                    notes: forms.reason.parse(str(f, "notes")),
                   }
                 : {
                     itemId: item.id,
@@ -455,9 +541,12 @@ export function StockAction({
         )}
         {type === "deduct" && (<>
           <Field label={`Quantidade de saída (${item.unit})`}>
-            <QtyInput name="quantity" />
+            <input name="quantity" type="number" min="0.001" max={Math.max(0,currentStock)} step="0.001" inputMode="decimal" value={quantity} onChange={event => setQuantity(event.target.value)} required aria-describedby="deduction-balance-help" />
           </Field>
-          <p className="muted">A baixa só altera o saldo após confirmação do servidor. Se estiver offline, ficará pendente na fila deste dispositivo.</p>
+          {quantity && (!deductionValid ? <p className="form-error" role="alert">{deductionQuantity > currentStock ? `O saldo disponível é ${num(item.current_stock)} ${item.unit}.` : "Informe uma quantidade positiva com até três casas decimais."}</p> : <p className="info-box" id="deduction-balance-help" aria-live="polite">
+            Saldo após a baixa: <strong>{num(projectedStock)} {item.unit}</strong>{projectedStock < Number(item.min_stock) ? <span> · ficará abaixo do mínimo ({num(item.min_stock)} {item.unit})</span> : null}
+          </p>)}
+          <p className="muted">A baixa só altera o saldo após confirmação do servidor. Sem conexão, ficará pendente na fila deste dispositivo e será identificada como tal.</p>
         </>)}
         <Field label={type === "deduct" ? "Motivo da saída" : "Observações"}>
           <textarea name="notes" maxLength={500} required={type === "deduct"} />
@@ -629,14 +718,22 @@ function LineForm({
   close: () => void;
   save: (v: Line) => Promise<void>;
 }) {
-  const initial = line?.quantity ?? (Number(req.suggested_qty) || 1);
-  const [quantity, setQuantity] = useState(String(initial)),
+  const availableUnits = purchaseUnits(item.unit);
+  const initialUnit = line?.unit && availableUnits.includes(line.unit)
+    ? line.unit
+    : preferredPurchaseUnit(item.unit);
+  const initialQuantity = line
+    ? convertQuantity(line.quantity, line.unit || item.unit, initialUnit)
+    : convertQuantity(Number(req.suggested_qty) || 1, item.unit, initialUnit);
+  const initialUnitPrice = line
+    ? convertUnitPrice(line.unitPrice, line.unit || item.unit, initialUnit)
+    : 0;
+  const [purchaseUnit, setPurchaseUnit] = useState(initialUnit),
+    [quantity, setQuantity] = useState(String(initialQuantity)),
     [basis, setBasis] = useState<"unit" | "total">(line?.priceBasis || "unit"),
     [price, setPrice] = useState(
       line
-        ? String(
-            (line.priceBasis === "unit" ? line.unitPrice : line.total) / 100,
-          )
+        ? String(Math.round((line.priceBasis === "unit" ? initialUnitPrice : line.total) / 100 * 100) / 100)
         : "",
     );
   const amount = readMoney(price);
@@ -645,12 +742,11 @@ function LineForm({
     basis === "unit" ? amount : Math.round((amount * 1000) / milli);
   const total =
     basis === "total" ? amount : Math.round((amount * milli) / 1000);
-  const min = minimum(history),
-    last = history[0],
-    avg = history.length
-      ? Math.round(
-          history.reduce((s, p) => s + p.unit_price_cents, 0) / history.length,
-        )
+  const comparableHistory = historyInUnit(history, item.unit, purchaseUnit);
+  const min = minimum(comparableHistory),
+    last = comparableHistory[0],
+    avg = comparableHistory.length
+      ? comparableHistory.reduce((s, p) => s + p.unit_price_cents, 0) / comparableHistory.length
       : 0;
   const signal =
     price && Number.isFinite(unitPrice) && min && last
@@ -677,7 +773,7 @@ function LineForm({
         <div>
           <strong>{item.name}</strong>
           <small>
-            Sugestão: {num(req.suggested_qty)} {item.unit}
+            Sugestão: {num(convertQuantity(Number(req.suggested_qty), item.unit, purchaseUnit))} {purchaseUnit}
           </small>
         </div>
       </div>
@@ -691,23 +787,40 @@ function LineForm({
           await save({
             requestId: req.id,
             quantity: q,
+            unit: purchaseUnit,
             unitPrice: forms.price.parse(unitPrice),
             total: forms.price.parse(total),
             priceBasis: basis,
           });
         }}
       >
-        <Field label={`Quantidade pega (${item.unit})`}>
-          <input
-            type="number"
-            min="0.001"
-            step="0.001"
-            inputMode="decimal"
-            value={quantity}
-            onChange={(e) => setQuantity(e.target.value)}
-            required
-          />
-        </Field>
+        <div className="form-grid">
+          <Field label={`Quantidade comprada (${purchaseUnit})`}>
+            <input
+              type="number"
+              min="0.001"
+              step={Math.max(0.001, convertQuantity(0.001, item.unit, purchaseUnit))}
+              inputMode="decimal"
+              value={quantity}
+              onChange={(e) => setQuantity(e.target.value)}
+              required
+            />
+          </Field>
+          {availableUnits.length > 1 && <Field label="Unidade de compra">
+            <select value={purchaseUnit} onChange={(e) => {
+              const next = e.target.value;
+              const nextQuantity = convertQuantity(Number(quantity) || 0, purchaseUnit, next);
+              if (basis === "unit") {
+                const currentTotal = Number.isFinite(total) ? total : 0;
+                setBasis("total");
+                setPrice(price ? display(currentTotal) : "");
+              }
+              setQuantity(String(nextQuantity));
+              setPurchaseUnit(next);
+            }}>{availableUnits.map(unit => <option value={unit} key={unit}>{unit}</option>)}</select>
+          </Field>}
+        </div>
+        {availableUnits.length > 1 && <p className="muted">Estoque registrado em {item.unit}; ao salvar, a quantidade e o saldo serão convertidos automaticamente.</p>}
         <div className="form-grid">
           <Field label="Preço unitário (R$)">
             <input
@@ -733,10 +846,10 @@ function LineForm({
           </Field>
         </div>
         {signal && <Badge tone={signal[0]}>{signal[1]}</Badge>}
-        {min && <p className="muted">Menor preço registrado: {money(min.unit_price_cents)} / {item.unit} em {min.location_name}.</p>}
+        {min && <p className="muted">Menor preço registrado: {money(min.unit_price_cents)} / {purchaseUnit} em {min.location_name}.</p>}
         {last && (
           <p className="muted">
-            Última compra: {money(last.unit_price_cents)} / {item.unit} em{" "}
+            Última compra: {money(last.unit_price_cents)} / {purchaseUnit} em{" "}
             {last.location_name}.
           </p>
         )}
@@ -888,9 +1001,10 @@ export function Cart({
                   <div className="list padded">
                     {list.map((r) => {
                       const i = getItem(r)!;
-                      const best = minimum(
-                        data.history.filter((p) => p.item_id === i.id),
-                      );
+                      const buyUnit = preferredPurchaseUnit(i.unit);
+                      const best = minimum(historyInUnit(
+                        data.history.filter((p) => p.item_id === i.id), i.unit, buyUnit,
+                      ));
                       const line = lines.find((l) => l.requestId === r.id);
                       return (
                         <div className="request-row" key={r.id}>
@@ -903,16 +1017,16 @@ export function Cart({
                               {line && <Badge tone="green">No carrinho</Badge>}
                             </div>
                             <small>
-                              {num(r.suggested_qty)} {i.unit} sugeridos ·{" "}
+                              {num(convertQuantity(Number(r.suggested_qty), i.unit, buyUnit))} {buyUnit} sugeridos ·{" "}
                               {r.requested_by || "Automático"}
                               {r.reported_remaining_qty !== null &&
-                                ` · Só restam ${num(r.reported_remaining_qty)} ${i.unit}`}
+                                ` · Só restam ${num(convertQuantity(Number(r.reported_remaining_qty), i.unit, buyUnit))} ${buyUnit}`}
                             </small>
                             {r.notes && <p>{r.notes}</p>}
                             {best && (
                               <span className="best">
                                 <TrendingDown size={14} />
-                                {money(best.unit_price_cents)} / {i.unit} ·{" "}
+                                {money(best.unit_price_cents)} / {buyUnit} ·{" "}
                                 {best.location_name}
                               </span>
                             )}
@@ -977,7 +1091,7 @@ export function Cart({
                   <div>
                     <strong>{i?.name || "Solicitação indisponível"}</strong>
                     <small>
-                      {num(l.quantity)} {i?.unit} × {money(l.unitPrice)}
+                      {num(l.quantity)} {l.unit || i?.unit} × {money(l.unitPrice)} / {l.unit || i?.unit}
                     </small>
                   </div>
                   <strong>{money(l.total)}</strong>
@@ -1142,7 +1256,7 @@ export function Cart({
               const item = getItem(getReq(line.requestId));
               return <label className="check" key={line.requestId}>
                 <input type="checkbox" checked={confirmed.includes(line.requestId)} onChange={(event) => setConfirmed((current) => event.target.checked ? [...current, line.requestId] : current.filter((id) => id !== line.requestId))} />
-                {item?.name || "Solicitação indisponível"} · {num(line.quantity)} {item?.unit} · {money(line.total)}
+                {item?.name || "Solicitação indisponível"} · {num(line.quantity)} {line.unit || item?.unit} · {money(line.total)}
               </label>;
             })}
             <div className="checkout-total">
@@ -1163,16 +1277,17 @@ export function Prices({ data }: { data: State }) {
       const h = data.history.filter(
         (p) => p.item_id === item && p.location_id === l.id,
       );
-      const low = minimum(h);
+      const unit = active ? preferredPurchaseUnit(active.unit) : "";
+      const comparable = active ? historyInUnit(h, active.unit, unit) : h;
+      const low = minimum(comparable);
       return low
         ? [
             {
               l,
               low: low.unit_price_cents,
-              last: h[0],
-              avg: Math.round(
-                h.reduce((s, p) => s + p.unit_price_cents, 0) / h.length,
-              ),
+              last: comparable[0],
+              avg: comparable.reduce((s, p) => s + p.unit_price_cents, 0) / comparable.length,
+              unit,
             },
           ]
         : [];
@@ -1182,13 +1297,12 @@ export function Prices({ data }: { data: State }) {
     (r) => r.status === "PENDING" && Number(r.suggested_qty) > 0,
   );
   const estimate = (r: Req, p: Price) =>
-    Math.round(
-      (Math.round(Number(r.suggested_qty) * 1000) * p.unit_price_cents) / 1000,
-    );
-  const split = req.map((r) => ({
-    r,
-    p: minimum(data.history.filter((p) => p.item_id === r.item_id)),
-  }));
+    Math.round(Number(r.suggested_qty) * p.unit_price_cents);
+  const split = req.map((r) => {
+    const it = data.items.find((item) => item.id === r.item_id);
+    const history = data.history.filter((p) => p.item_id === r.item_id);
+    return { r, p: it ? minimum(historyInUnit(history, it.unit, it.unit)) : undefined };
+  });
   const covered = split.filter((x) => x.p).length;
   const splitTotal = split.reduce(
     (sum, x) => sum + (x.p ? estimate(x.r, x.p) : 0),
@@ -1196,13 +1310,11 @@ export function Prices({ data }: { data: State }) {
   );
   const single = data.locations
     .flatMap((l) => {
-      const list = req.map((r) =>
-        minimum(
-          data.history.filter(
-            (p) => p.item_id === r.item_id && p.location_id === l.id,
-          ),
-        ),
-      );
+      const list = req.map((r) => {
+        const it = data.items.find((item) => item.id === r.item_id);
+        const history = data.history.filter((p) => p.item_id === r.item_id && p.location_id === l.id);
+        return it ? minimum(historyInUnit(history, it.unit, it.unit)) : undefined;
+      });
       return req.length && list.every(Boolean)
         ? [{ l, total: list.reduce((s, p, i) => s + estimate(req[i], p!), 0) }]
         : [];
@@ -1292,14 +1404,14 @@ export function Prices({ data }: { data: State }) {
               </tr>
             </thead>
             <tbody>
-              {rows.map(({ l, low, last, avg }) => (
+              {rows.map(({ l, low, last, avg, unit }) => (
                 <tr key={l.id}>
                   <td>
                     <strong>{l.name}</strong>
                     <small>{l.neighborhood_city}</small>
                   </td>
                   <td>
-                    <strong>{money(low)}</strong> / {active?.unit}
+                    <strong>{money(low)}</strong> / {unit}
                   </td>
                   <td>
                     {money(last.unit_price_cents)}
@@ -1618,41 +1730,95 @@ function CatalogForm({data, product, cmd, close}: {data: State; product?: Catalo
     </Form>
   </Modal>;
 }
+function recipeTotals(recipe: Recipe) {
+  const linesComplete = recipe.items.length > 0 && recipe.items.every(line => line.cost_cents != null);
+  const complete = linesComplete && recipe.additional_cost_cents != null && Number(recipe.yield_quantity) > 0;
+  const totalCents = complete
+    ? recipe.items.reduce((sum, line) => sum + (line.cost_cents || 0), 0) + recipe.additional_cost_cents!
+    : null;
+  const unitCostCents = totalCents == null ? null : Math.round(totalCents / Number(recipe.yield_quantity));
+  const profitCents = unitCostCents == null || recipe.sale_price_cents == null ? null : recipe.sale_price_cents - unitCostCents;
+  const margin = profitCents == null || !recipe.sale_price_cents ? null : profitCents / recipe.sale_price_cents * 100;
+  return { complete, totalCents, unitCostCents, profitCents, margin };
+}
+function exportRecipes(data: State) {
+  const safe = (value: string | number | null | undefined) => {
+    let text = String(value ?? "");
+    if (/^[\s\u0000-\u001f]*[=+@-]/.test(text)) text = "'" + text;
+    return `"${text.replace(/"/g, '""')}"`;
+  };
+  const reais = (cents: number | null) => cents == null ? "" : (cents / 100).toFixed(2).replace(".", ",");
+  const rows: (string | number | null)[][] = [["Prato", "Código PDV", "Revisão", "Insumo", "Quantidade", "Unidade", "Custo do insumo (R$)", "Custo adicional (R$)", "Rendimento", "Custo total da ficha (R$)", "Custo por unidade (R$)", "Preço de venda (R$)", "Lucro por unidade (R$)", "Margem sobre venda (%)"]];
+  for (const recipe of data.recipes) {
+    const totals = recipeTotals(recipe);
+    const summary = [reais(recipe.additional_cost_cents), recipe.yield_quantity == null ? "" : num(recipe.yield_quantity), reais(totals.totalCents), reais(totals.unitCostCents), reais(recipe.sale_price_cents), reais(totals.profitCents), totals.margin == null ? "" : totals.margin.toFixed(1).replace(".", ",")];
+    if (!recipe.items.length) rows.push([recipe.name, recipe.consumer_code, recipe.review_required ? "Pendente" : "Revisada", "", "", "", "", ...summary]);
+    for (const line of recipe.items) {
+      const item = data.items.find(i => i.id === line.item_id);
+      rows.push([recipe.name, recipe.consumer_code, recipe.review_required ? "Pendente" : "Revisada", item?.name ?? "Insumo não encontrado", num(line.quantity), item?.unit ?? "", reais(line.cost_cents ?? null), ...summary]);
+    }
+  }
+  const blob = new Blob(["\ufeff" + rows.map(row => row.map(safe).join(";")).join("\r\n")], {type:"text/csv;charset=utf-8"});
+  const url = URL.createObjectURL(blob), link = document.createElement("a");
+  link.href = url; link.download = "fichas-tecnicas-e-custos.csv"; link.click(); setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
 export function Recipes({ data, cmd }: { data: State; cmd: Command }) {
   const [edit, setEdit] = useState<Recipe | true | null>(null);
+  const [filter, setFilter] = useState("");
+  const canEditRecipes = isAdmin(data) || data.user.role === "NUTRICIONISTA";
+  const visibleRecipes = data.recipes.filter(recipe => `${recipe.name} ${recipe.consumer_code}`.toLocaleLowerCase("pt-BR").includes(filter.trim().toLocaleLowerCase("pt-BR")));
   return (
     <>
-      <Catalog data={data} cmd={cmd} />
+      {isAdmin(data) && <Catalog data={data} cmd={cmd} />}
       <section className="panel">
         <div className="panel-header">
           <div>
             <h2>Fichas técnicas Delivery</h2>
-            <p>Consumo unitário por produto vendido.</p>
+            <p>Insumos por prato, rendimento, custos e preço de venda.</p>
           </div>
-          <Button kind="primary" onClick={() => setEdit(true)}>
+          <div className="form-actions"><Button onClick={() => exportRecipes(data)} disabled={!data.recipes.length}><Download size={18} /> Baixar fichas (CSV)</Button>{canEditRecipes && <Button kind="primary" onClick={() => setEdit(true)}>
             <Plus size={18} /> Nova ficha
-          </Button>
+          </Button>}</div>
         </div>
-        <div className="list padded">
-          {data.recipes.map((r) => (
-            <div className="list-row" key={r.id}>
-              <span className="item-icon violet">
-                <Package size={17} />
-              </span>
-              <div>
-                <strong>{r.name}</strong>
-                <small>
-                  {r.consumer_code} · {r.items.length} insumos {r.review_required ? "· Revisão obrigatória" : ""}
-                </small>
+        <div className="padded recipe-filter"><Field label="Buscar prato ou código PDV"><input value={filter} onChange={e => setFilter(e.target.value)} placeholder="Ex.: Yakisoba ou 33" /></Field></div>
+        {!visibleRecipes.length && <Empty>{data.recipes.length ? "Nenhuma ficha encontrada com essa busca." : "Nenhuma ficha cadastrada."}</Empty>}
+        <div className="padded stack recipe-list">
+          {visibleRecipes.map(recipe => {
+            const totals = recipeTotals(recipe);
+            return <details className="recipe-card" key={recipe.id}>
+              <summary>
+                <span className="recipe-card-title">{recipe.name}</span>
+                <small>{recipe.consumer_code} · {recipe.items.length} insumos{recipe.review_required ? " · Revisão obrigatória" : ""}</small>
+                <strong>{totals.unitCostCents == null ? "Custo a revisar" : `${money(totals.unitCostCents)} / unidade`}</strong>
+              </summary>
+              <div className="recipe-card-body">
+                <div className="recipe-ingredients">
+                  {recipe.items.length ? recipe.items.map(line => {
+                    const item = data.items.find(candidate => candidate.id === line.item_id);
+                    return <div className="list-row" key={line.item_id}>
+                      <span>{item?.name || "Insumo não encontrado"} · {num(line.quantity)} {item?.unit || ""}</span>
+                      <strong>{line.cost_cents == null ? "Custo não informado" : money(line.cost_cents)}</strong>
+                    </div>;
+                  }) : <p>Ficha sem insumos; precisa ser preenchida.</p>}
+                </div>
+                <div className="recipe-cost-summary">
+                  <span>Custo adicional<strong>{recipe.additional_cost_cents == null ? "Não informado" : money(recipe.additional_cost_cents)}</strong></span>
+                  <span>Rendimento<strong>{recipe.yield_quantity ?? "Não informado"}</strong></span>
+                  <span>Custo total da ficha<strong>{totals.totalCents == null ? "Incompleto" : money(totals.totalCents)}</strong></span>
+                  <span>Custo por unidade<strong>{totals.unitCostCents == null ? "Incompleto" : money(totals.unitCostCents)}</strong></span>
+                  <span>Preço de venda<strong>{recipe.sale_price_cents == null ? "Não informado" : money(recipe.sale_price_cents)}</strong></span>
+                  <span>Lucro por unidade<strong>{totals.profitCents == null ? "Incompleto" : money(totals.profitCents)}</strong></span>
+                  <span>Margem sobre venda<strong>{totals.margin == null ? "—" : `${totals.margin.toFixed(1).replace(".", ",")}%`}</strong></span>
+                </div>
+                {recipe.review_required && <Badge tone="amber">Esta ficha ainda precisa de revisão antes de baixar estoque.</Badge>}
+                {canEditRecipes && <div className="form-actions recipe-card-actions">
+                  <Button onClick={() => setEdit(recipe)}><Pencil size={15} /> Editar ficha</Button>
+                  <Button onClick={async () => { if (window.confirm(`Excluir a ficha ${recipe.name}? O histórico será preservado.`)) await cmd("recipeArchive", {id:recipe.id}); }}><Trash2 size={15}/> Excluir ficha</Button>
+                </div>}
               </div>
-              <Button onClick={() => setEdit(r)}>
-                <Pencil size={15} /> Editar
-              </Button>
-              <Button onClick={async () => { if (window.confirm(`Excluir a ficha ${r.name}? O histórico será preservado.`)) await cmd("recipeArchive", {id:r.id}); }}><Trash2 size={15}/> Excluir</Button>
-            </div>
-          ))}
+            </details>;
+          })}
         </div>
-        {!data.recipes.length && <Empty>Nenhuma ficha cadastrada.</Empty>}
       </section>
       {edit && (
         <RecipeForm
@@ -1682,6 +1848,11 @@ function RecipeForm({
       key: i,
     })),
   );
+  const matchedProduct = data.catalog.find(product => product.kind === "PRODUCT" && product.pdv_code === recipe?.consumer_code);
+  const [linkedProductId, setLinkedProductId] = useState(matchedProduct?.id || "");
+  const [recipeName, setRecipeName] = useState(recipe?.name || "");
+  const [recipeCode, setRecipeCode] = useState(recipe?.consumer_code || "");
+  const linkableProducts = data.catalog.filter(product => product.active && product.kind === "PRODUCT").sort((a,b) => a.name.localeCompare(b.name, "pt-BR"));
   return (
     <Modal
       title={recipe ? "Editar ficha técnica" : "Nova ficha técnica"}
@@ -1693,6 +1864,7 @@ function RecipeForm({
           const items = lines.map((l) => ({
             itemId: str(f, `item${l.key}`),
             quantity: qty(f, `qty${l.key}`),
+            costCents: str(f, `cost${l.key}`).trim() === "" ? null : forms.price.parse(readMoney(str(f, `cost${l.key}`))),
           }));
           if (
             !items.length ||
@@ -1702,9 +1874,12 @@ function RecipeForm({
           if (
             await cmd("recipe", {
               id: recipe?.id,
-              name: forms.text.parse(str(f, "name")),
-              code: forms.text.parse(str(f, "code")),
+              name: forms.text.parse(recipeName),
+              code: forms.text.parse(recipeCode),
               reviewed: recipe?.review_required ? f.get("reviewed") === "on" : true,
+              additionalCostCents: str(f, "additionalCost").trim() === "" ? null : forms.price.parse(readMoney(str(f, "additionalCost"))),
+              yieldQuantity: str(f, "yield").trim() === "" ? null : forms.quantity.parse(str(f, "yield")),
+              salePriceCents: str(f, "salePrice").trim() === "" ? null : forms.price.parse(readMoney(str(f, "salePrice"))),
               items,
             })
           )
@@ -1712,18 +1887,34 @@ function RecipeForm({
         }}
       >
         {recipe?.review_required && <div className="info-box"><strong>Revisão obrigatória</strong><p>Confira código PDV, todos os insumos, quantidades e unidades antes de habilitar a baixa. Salve sem marcar se ainda houver dúvidas.</p><label className="check"><input type="checkbox" name="reviewed"/> Conferi esta ficha e autorizo seu uso em baixas.</label></div>}
+        {linkableProducts.length > 0 && <Field label="Vincular ao produto do catálogo (atalho)">
+          <select value={linkedProductId} onChange={event => {
+            const product = linkableProducts.find(candidate => candidate.id === event.target.value);
+            setLinkedProductId(product?.id || "");
+            if (product) { setRecipeName(product.name); setRecipeCode(product.pdv_code); }
+          }}>
+            <option value="">Escolher produto pelo nome e código PDV</option>
+            {linkableProducts.map(product => <option key={product.id} value={product.id}>{product.name} · {product.pdv_code}</option>)}
+          </select>
+        </Field>}
         <Field label="Produto vendido">
-          <input name="name" defaultValue={recipe?.name} required />
+          <input name="name" value={recipeName} onChange={event => setRecipeName(event.target.value)} required />
         </Field>
         <Field label="Código do Consumer">
-          <input name="code" defaultValue={recipe?.consumer_code} required />
+          <input name="code" value={recipeCode} onChange={event => { setRecipeCode(event.target.value); setLinkedProductId(""); }} required />
         </Field>
+        <div className="form-grid">
+          <Field label="Custo adicional da receita (R$)"><input name="additionalCost" inputMode="decimal" placeholder="0,00" defaultValue={recipe?.additional_cost_cents == null ? "" : (recipe.additional_cost_cents / 100).toFixed(2)} /></Field>
+          <Field label="Rendimento (porções/unidades)"><input name="yield" type="number" min="0.001" step="0.001" defaultValue={recipe?.yield_quantity ?? (recipe ? "" : "1")} /></Field>
+          <Field label="Preço de venda por unidade (R$)"><input name="salePrice" inputMode="decimal" placeholder="Opcional" defaultValue={recipe?.sale_price_cents == null ? "" : (recipe.sale_price_cents / 100).toFixed(2)} /></Field>
+        </div>
+        <p className="muted">Informe custos dos insumos pela quantidade usada nesta ficha. O custo total, custo unitário, lucro e margem serão calculados quando os dados estiverem completos.</p>
         {lines.map((l, i) => (
           <div className="form-grid recipe-line" key={l.key}>
             <Field label={`Insumo ${i + 1}`}>
               <select name={`item${l.key}`} defaultValue={l.item_id} required>
                 <option value="">Selecione</option>
-                {data.items.map((it) => (
+                {data.items.filter(it => it.active).sort((a,b) => a.name.localeCompare(b.name, "pt-BR")).map((it) => (
                   <option value={it.id} key={it.id}>
                     {it.name} ({it.unit})
                   </option>
@@ -1733,6 +1924,7 @@ function RecipeForm({
             <Field label="Consumo por venda">
               <QtyInput name={`qty${l.key}`} value={l.quantity} />
             </Field>
+            <Field label="Custo desta quantidade (R$), opcional"><input name={`cost${l.key}`} inputMode="decimal" placeholder="Ex.: 0,35" defaultValue={l.cost_cents == null ? "" : (l.cost_cents / 100).toFixed(2)} /></Field>
             <Button
               kind="icon"
               aria-label="Remover insumo"
@@ -1982,7 +2174,7 @@ export function UsersView({ data, cmd }: { data: State; cmd: Command }) {
               <div>
                 <strong>{u.name}</strong>
                 <small>
-                  {u.email} · {roleNames[u.role]}
+                  {u.email} · {roleNames[u.role]}{u.role !== "ADM_MASTER" && ` · ${(u.branch_ids || []).map(id => data.branches.find(branch => branch.id === id)?.name || id).join(", ") || "sem filial"}`}
                 </small>
               </div>
               <Badge tone={u.active ? "green" : "gray"}>
@@ -2019,6 +2211,7 @@ export function UsersView({ data, cmd }: { data: State; cmd: Command }) {
                   role: str(f, "role"),
                   active: f.get("active") === "on",
                   password: String(f.get("password") || "") || undefined,
+                  branchIds: f.getAll("branchIds").map(String),
                 })
               )
                 setEdit(null);
@@ -2044,6 +2237,12 @@ export function UsersView({ data, cmd }: { data: State; cmd: Command }) {
                 ))}
               </select>
             </Field>
+            <Field label="Filiais permitidas · selecione uma ou mais">
+              <select name="branchIds" multiple size={Math.min(5, Math.max(2, data.branches.filter(branch => branch.active).length))} defaultValue={u?.branch_ids || []}>
+                {data.branches.filter(branch => branch.active).map(branch => <option key={branch.id} value={branch.id}>{branch.name} · {branch.kind === "MATRIZ" ? "Matriz" : "Filial"}</option>)}
+              </select>
+            </Field>
+            <p className="muted">Usuários comuns precisam ter ao menos uma filial; o ADM Master administra todas.</p>
             <Field
               label={
                 u
@@ -2174,7 +2373,7 @@ export function RegistrationReview({
                 "reviewRegistration",
                 role === "reject"
                   ? { id: review.id, decision: "reject" }
-                  : { id: review.id, decision: "approve", role },
+                  : { id: review.id, decision: "approve", role, branchIds: f.getAll("branchIds").map(String) },
               );
               setReview(null);
             }}
@@ -2186,13 +2385,81 @@ export function RegistrationReview({
                 </option>
                 <option value="OPERADOR">Aprovar como Operador</option>
                 <option value="COMPRADOR">Aprovar como Comprador</option>
+                <option value="NUTRICIONISTA">Aprovar como Nutricionista</option>
                 <option value="ADM">Aprovar como Administrador</option>
                 <option value="reject">Recusar cadastro</option>
               </select>
             </Field>
+            <Field label="Filiais de acesso · selecione uma ou mais">
+              <select name="branchIds" multiple size={Math.min(5, Math.max(2, data.branches.filter(branch => branch.active).length))}>
+                {data.branches.filter(branch => branch.active).map(branch => <option key={branch.id} value={branch.id}>{branch.name}</option>)}
+              </select>
+            </Field>
+            <p className="muted">Uma filial ativa é obrigatória para aprovar usuários que não sejam ADM Master.</p>
           </Form>
         </Modal>
       )}
     </section>
   );
+}
+
+
+export function BranchesView({ data, cmd, canManage }: { data: State; cmd: Command; canManage: boolean }) {
+  const [editing, setEditing] = useState<Branch | true | null>(null);
+  const [legacyTarget, setLegacyTarget] = useState("");
+  const [error, setError] = useState("");
+  const branch = editing && editing !== true ? editing : undefined;
+  const activeBranches = data.branches.filter(item => item.active);
+  return <div className="stack">
+    {canManage && data.has_unassigned_data && <section className="panel branch-warning">
+      <div className="panel-header"><div><h2>Dados operacionais antigos sem filial</h2><p>{data.unassigned_count} registro(s) ainda estão isolados e em modo somente leitura.</p></div><Badge tone="amber">Atribuição pendente</Badge></div>
+      <p>Crie/identifique a filial matriz e transfira os dados operacionais uma única vez. Escolha uma filial ativa ainda sem dados para evitar colisões de códigos. A operação preserva o histórico e vínculos e é revertida integralmente se houver conflito. Auditorias globais de usuários e filiais continuam sem filial.</p>
+      {activeBranches.length > 0 && <Field label="Destino da migração"><select value={legacyTarget} onChange={event => setLegacyTarget(event.target.value)}><option value="">Selecione uma filial ativa</option>{activeBranches.map(item => <option key={item.id} value={item.id}>{item.name} · {item.kind === "MATRIZ" ? "Matriz" : "Filial"}</option>)}</select></Field>}
+      <ErrorText error={error} />
+      <Button kind="primary" disabled={!activeBranches.length || !legacyTarget} onClick={async () => {
+        const target = legacyTarget;
+        if (!target) return;
+        const name = data.branches.find(item => item.id === target)?.name || "filial selecionada";
+        if (!window.confirm(`Mover os dados operacionais antigos sem filial para “${name}”? A ação é transacional, mas não será possível desfazer pela tela.`)) return;
+        setError("");
+        try { await cmd("branchAssignLegacy", { branchId: target }); }
+        catch (e) { setError(explain(e)); }
+      }}>Atribuir dados operacionais antigos</Button>
+    </section>}
+    <section className="panel">
+      <div className="panel-header"><div><h2>Filiais e matriz</h2><p>{canManage ? "Dados, permissões e configuração ficam isolados por unidade." : "Esta tela mostra somente as unidades vinculadas à sua conta. Para criar ou alterar uma unidade, solicite ao ADM Master."}</p></div>{canManage && <Button kind="primary" onClick={() => setEditing(true)}>Nova filial</Button>}</div>
+      <div className="list padded">
+        {data.branches.map(item => <div className="list-row" key={item.id}>
+          <span className="branch-color" style={{ background: item.brand_color }} />
+          {item.logo_url && <img className="branch-logo" src={item.logo_url} alt="" />}
+          <div><strong>{item.name}</strong><small>{item.kind === "MATRIZ" ? "Matriz" : "Filial"}{item.address ? ` · ${item.address}` : ""}</small></div>
+          <Badge tone={item.active ? "green" : "gray"}>{item.active ? "Ativa" : "Inativa"}</Badge>
+          {canManage && <Button onClick={() => setEditing(item)}>Editar</Button>}
+        </div>)}
+      </div>
+      {!data.branches.length && <Empty>{canManage ? "Nenhuma filial criada. Comece cadastrando a matriz." : "Nenhuma filial está vinculada à sua conta. Solicite ao ADM Master que configure seu acesso."}</Empty>}
+    </section>
+    {canManage && editing && <Modal title={branch ? "Editar unidade" : "Nova matriz ou filial"} onClose={() => setEditing(null)}>
+      <Form close={() => setEditing(null)} save={async f => {
+        const payload = {
+          id: branch?.id,
+          name: forms.text.parse(str(f,"name")),
+          kind: str(f,"kind"),
+          address: str(f,"address"),
+          logoUrl: str(f,"logoUrl"),
+          brandColor: str(f,"brandColor"),
+          active: f.get("active") === "on",
+        };
+        const ok = await cmd(branch ? "branchUpdate" : "branchCreate", branch ? payload : { ...payload, active: undefined });
+        if (ok) setEditing(null);
+      }}>
+        <Field label="Nome da unidade"><input name="name" required maxLength={150} defaultValue={branch?.name} placeholder="Nordeschina · Boa Viagem" /></Field>
+        <Field label="Tipo"><select name="kind" defaultValue={branch?.kind || (data.branches.some(item => item.active && item.kind === "MATRIZ") ? "FILIAL" : "MATRIZ")}><option value="MATRIZ">Matriz</option><option value="FILIAL">Filial</option></select></Field>
+        <Field label="Endereço (opcional)"><input name="address" maxLength={300} defaultValue={branch?.address} /></Field>
+        <Field label="Logo (URL HTTPS, opcional)"><input name="logoUrl" type="url" maxLength={500} defaultValue={branch?.logo_url} placeholder="https://…" /></Field>
+        <Field label="Cor da marca"><input name="brandColor" type="color" defaultValue={branch?.brand_color || "#c24b16"} /></Field>
+        {branch && <label className="check"><input name="active" type="checkbox" defaultChecked={branch.active} /> Unidade ativa</label>}
+      </Form>
+    </Modal>}
+  </div>;
 }
