@@ -2410,10 +2410,13 @@ export function BranchesView({ data, cmd, canManage }: { data: State; cmd: Comma
   const [error, setError] = useState("");
   const branch = editing && editing !== true ? editing : undefined;
   const activeBranches = data.branches.filter(item => item.active);
+  const hasActiveMatrix = activeBranches.some(item => item.kind === "MATRIZ");
+  const firstMatrixSetup = canManage && data.has_unassigned_data && data.branches.length === 0;
   return <div className="stack">
     {canManage && data.has_unassigned_data && <section className="panel branch-warning">
       <div className="panel-header"><div><h2>Dados operacionais antigos sem filial</h2><p>{data.unassigned_count} registro(s) ainda estão isolados e em modo somente leitura.</p></div><Badge tone="amber">Atribuição pendente</Badge></div>
-      <p>Crie/identifique a filial matriz e transfira os dados operacionais uma única vez. Escolha uma filial ativa ainda sem dados para evitar colisões de códigos. A operação preserva o histórico e vínculos e é revertida integralmente se houver conflito. Auditorias globais de usuários e filiais continuam sem filial.</p>
+      <p>Crie/identifique a matriz principal e transfira os dados operacionais uma única vez. A operação preserva histórico e vínculos, e é revertida integralmente se houver conflito. Auditorias globais de usuários e filiais continuam sem filial.</p>
+      {firstMatrixSetup && <div className="info-box"><strong>Matriz principal: Nordeschina</strong><p>Crie a primeira unidade com o nome “Nordeschina” e tipo “Matriz”. Ela aparecerá como destino para atribuir estes {data.unassigned_count} registros; nenhum dado será apagado.</p></div>}
       {activeBranches.length > 0 && <Field label="Destino da migração"><select value={legacyTarget} onChange={event => setLegacyTarget(event.target.value)}><option value="">Selecione uma filial ativa</option>{activeBranches.map(item => <option key={item.id} value={item.id}>{item.name} · {item.kind === "MATRIZ" ? "Matriz" : "Filial"}</option>)}</select></Field>}
       <ErrorText error={error} />
       <Button kind="primary" disabled={!activeBranches.length || !legacyTarget} onClick={async () => {
@@ -2427,7 +2430,7 @@ export function BranchesView({ data, cmd, canManage }: { data: State; cmd: Comma
       }}>Atribuir dados operacionais antigos</Button>
     </section>}
     <section className="panel">
-      <div className="panel-header"><div><h2>Filiais e matriz</h2><p>{canManage ? "Dados, permissões e configuração ficam isolados por unidade." : "Esta tela mostra somente as unidades vinculadas à sua conta. Para criar ou alterar uma unidade, solicite ao ADM Master."}</p></div>{canManage && <Button kind="primary" onClick={() => setEditing(true)}>Nova filial</Button>}</div>
+      <div className="panel-header"><div><h2>Filiais e matriz</h2><p>{canManage ? "Dados, permissões e configuração ficam isolados por unidade." : "Esta tela mostra somente as unidades vinculadas à sua conta. Para criar ou alterar uma unidade, solicite ao ADM Master."}</p></div>{canManage && <Button kind="primary" onClick={() => setEditing(true)}>{!data.branches.length ? "Criar matriz Nordeschina" : hasActiveMatrix ? "Nova filial" : "Criar matriz"}</Button>}</div>
       <div className="list padded">
         {data.branches.map(item => <div className="list-row" key={item.id}>
           <span className="branch-color" style={{ background: item.brand_color }} />
@@ -2437,7 +2440,7 @@ export function BranchesView({ data, cmd, canManage }: { data: State; cmd: Comma
           {canManage && <Button onClick={() => setEditing(item)}>Editar</Button>}
         </div>)}
       </div>
-      {!data.branches.length && <Empty>{canManage ? "Nenhuma filial criada. Comece cadastrando a matriz." : "Nenhuma filial está vinculada à sua conta. Solicite ao ADM Master que configure seu acesso."}</Empty>}
+      {!data.branches.length && <Empty>{canManage ? "Nenhuma unidade cadastrada. Crie a matriz Nordeschina para manter os dados existentes como principal." : "Nenhuma filial está vinculada à sua conta. Solicite ao ADM Master que configure seu acesso."}</Empty>}
     </section>
     {canManage && editing && <Modal title={branch ? "Editar unidade" : "Nova matriz ou filial"} onClose={() => setEditing(null)}>
       <Form close={() => setEditing(null)} save={async f => {
@@ -2453,7 +2456,7 @@ export function BranchesView({ data, cmd, canManage }: { data: State; cmd: Comma
         const ok = await cmd(branch ? "branchUpdate" : "branchCreate", branch ? payload : { ...payload, active: undefined });
         if (ok) setEditing(null);
       }}>
-        <Field label="Nome da unidade"><input name="name" required maxLength={150} defaultValue={branch?.name} placeholder="Nordeschina · Boa Viagem" /></Field>
+        <Field label="Nome da unidade"><input name="name" required maxLength={150} defaultValue={branch?.name || (!data.branches.length ? "Nordeschina" : "")} placeholder="Nordeschina · Boa Viagem" /></Field>
         <Field label="Tipo"><select name="kind" defaultValue={branch?.kind || (data.branches.some(item => item.active && item.kind === "MATRIZ") ? "FILIAL" : "MATRIZ")}><option value="MATRIZ">Matriz</option><option value="FILIAL">Filial</option></select></Field>
         <Field label="Endereço (opcional)"><input name="address" maxLength={300} defaultValue={branch?.address} /></Field>
         <Field label="Logo (URL HTTPS, opcional)"><input name="logoUrl" type="url" maxLength={500} defaultValue={branch?.logo_url} placeholder="https://…" /></Field>
