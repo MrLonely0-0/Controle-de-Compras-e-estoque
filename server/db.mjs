@@ -45,11 +45,14 @@ export const migrate = () =>
 export function hash(password, salt = randomBytes(16).toString("hex")) {
   return `${salt}:${scryptSync(password, salt, 64).toString("hex")}`;
 }
+const passwordHashPattern = /^([a-f0-9]{32}):([a-f0-9]{128})$/i;
 export function verify(password, stored) {
-  return timingSafeEqual(
-    Buffer.from(hash(password, stored.split(":")[0])),
-    Buffer.from(stored),
-  );
+  if (typeof stored !== "string") return false;
+  const match = passwordHashPattern.exec(stored);
+  if (!match) return false;
+  const expected = Buffer.from(match[2], "hex");
+  const actual = scryptSync(password, match[1], 64);
+  return actual.length === expected.length && timingSafeEqual(actual, expected);
 }
 export async function listenChanges(fn) {
   if (embedded) return embedded.listen("changes", fn);
