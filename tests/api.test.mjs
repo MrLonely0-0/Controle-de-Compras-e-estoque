@@ -856,15 +856,22 @@ test("login bloqueia depois de dez tentativas e registra um único evento de thr
   assert.equal((await call("login", {
     body: { email: "master@nordeschina.demo", password: "Nordeschina2026!" },
   })).status, 200, "login válido reinicia a janela do limitador");
+  const before = await call("security", { cookie: master });
+  assert.equal(before.status, 200);
   for (let attempt = 0; attempt < 10; attempt++) {
     assert.equal((await call("login", {
       body: { email: "nao-existe@example.com", password: "senha-incorreta" },
     })).status, 401);
   }
-  assert.equal((await call("login", {
-    body: { email: "nao-existe@example.com", password: "senha-incorreta" },
-  })).status, 429);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    assert.equal((await call("login", {
+      body: { email: "nao-existe@example.com", password: "senha-incorreta" },
+    })).status, 429);
+  }
   const report = await call("security", { cookie: master });
   assert.equal(report.status, 200);
-  assert.ok(report.body.summary.throttled_logins >= 1);
+  assert.equal(
+    report.body.summary.throttled_logins - before.body.summary.throttled_logins,
+    1,
+  );
 });
