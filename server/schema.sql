@@ -1,4 +1,4 @@
--- Filiais são criadas explicitamente pelo ADM Master; a migração não cria nenhuma automaticamente.
+-- O schema mantém registros legados sem filial; o app cria Nordeschina para recebê-los quando ainda não há matriz ativa.
 CREATE TABLE IF NOT EXISTS branches (
   id text PRIMARY KEY,
   name text NOT NULL,
@@ -132,7 +132,7 @@ CREATE TABLE IF NOT EXISTS registrations (
 CREATE UNIQUE INDEX IF NOT EXISTS registrations_pending_email_idx ON registrations(email) WHERE status='PENDING';
 
 
--- Multi-filial: preserva os dados atuais sem filial (NULL) para que o Master escolha explicitamente seu destino.
+-- Multi-filial: preserva linhas sem filial (NULL); a inicialização só as atribui à Nordeschina quando não há outra matriz ativa.
 CREATE OR REPLACE FUNCTION app_current_branch_id() RETURNS text
 LANGUAGE sql STABLE AS $$
   SELECT NULLIF(current_setting('app.branch_id', true), '')

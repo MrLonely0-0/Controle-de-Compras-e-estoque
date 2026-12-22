@@ -2,16 +2,23 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { PGlite } from "@electric-sql/pglite";
+import { initializeNordeschinaFromLegacy } from "../server/branch-migration.mjs";
 
 const schema = await readFile(new URL("../server/schema.sql", import.meta.url), "utf8");
-const load = await readFile(new URL("../entregaveis/carga-app-revisao.sql", import.meta.url), "utf8");
+let load = null;
+try {
+  load = await readFile(new URL("../entregaveis/carga-app-revisao.sql", import.meta.url), "utf8");
+} catch (error) {
+  if (error.code !== "ENOENT") throw error;
+}
+const loadOptions = load ? {} : { skip: "Requer o artefato operacional ignorado entregaveis/carga-app-revisao.sql" };
 async function prepareMatrix(db) {
   await db.query("INSERT INTO branches(id,name,kind) VALUES('branch-test','Matriz de teste','MATRIZ')");
   await db.query("SELECT set_config('app.user_role','ADM_MASTER',false),set_config('app.branch_id','branch-test',false)");
   await db.query("INSERT INTO branch_settings(branch_id) VALUES('branch-test')");
 }
 
-test("carga das fichas valida, é repetível e corrige Guaraná 64 para 108", async () => {
+test("carga das fichas valida, é repetível e corrige Guaraná 64 para 108", loadOptions, async () => {
   const db = new PGlite();
   try {
     await db.exec(schema);
@@ -56,7 +63,7 @@ test("carga das fichas valida, é repetível e corrige Guaraná 64 para 108", as
   }
 });
 
-test("carga interrompe e reverte se o código 108 já estiver ocupado", async () => {
+test("carga interrompe e reverte se o código 108 já estiver ocupado", loadOptions, async () => {
   const db = new PGlite();
   try {
     await db.exec(schema);
@@ -70,6 +77,112 @@ test("carga interrompe e reverte se o código 108 já estiver ocupado", async ()
     );
     await db.exec("ROLLBACK");
     assert.equal((await db.query("SELECT count(*)::int n FROM recipes WHERE id LIKE 'imp_r_%'")).rows[0].n, 0);
+  } finally {
+    await db.close();
+  }
+});
+
+test("bootstrap mantém fichas antigas visíveis na matriz Nordeschina e recompõe o saldo inicial sem duplicar histórico", async () => {
+  const db = new PGlite();
+  try {
+    await db.exec(schema);
+    await db.query("INSERT INTO users(id,name,email,password_hash,role) VALUES('legacy-user','Usuária legada','legacy@example.com','hash','OPERADOR')");
+    await db.query(`SELECT
+      set_config('app.user_role','ADM_MASTER',false),
+      set_config('app.user_id','master',false),
+      set_config('app.branch_id','__unassigned__',false),
+      set_config('app.seed_unassigned','on',false),
+      set_config('app.allow_master_audit','on',false)`);
+    await db.query(`INSERT INTO items(id,name,category,unit,current_stock,min_stock,ideal_stock,deduction_mode)
+      VALUES('legacy-item','Insumo sem filial','Mercearia','kg',5.125,1,10,'AUTO'),
+            ('legacy-item-with-history','Insumo com histórico','Proteínas','kg',2,0,5,'MANUAL')`);
+    await db.query("INSERT INTO recipes(id,name,consumer_code) VALUES('legacy-recipe','Ficha antiga visível','LEGACY-RECIPE')");
+    await db.query("INSERT INTO recipe_items(recipe_id,item_id,quantity,cost_cents) VALUES('legacy-recipe','legacy-item',0.25,125)");
+    await db.query(`INSERT INTO stock_movements
+      (id,item_id,user_id,user_name,user_role,operation_id,movement_type,quantity,stock_before,stock_after,reason)
+      VALUES('legacy-existing-movement','legacy-item-with-history','legacy-user','Usuária legada','OPERADOR',
+        'legacy-existing-operation','INITIAL',2,0,2,'Histórico existente')`);
+    await db.query(`INSERT INTO audit_logs
+      (id,user_name,user_role,action,entity_type,entity_id,entity_name,device_type)
+      VALUES('legacy-item-audit','ADM Master','ADM_MASTER','CREATE','items','legacy-item','Insumo sem filial','DESKTOP'),
+            ('global-user-audit','ADM Master','ADM_MASTER','CREATE','users','legacy-user','Usuária legada','DESKTOP')`);
+
+    let migration;
+    await db.transaction(async client => {
+      migration = await initializeNordeschinaFromLegacy(client);
+    });
+    assert.equal(migration.created, true);
+    assert.equal(migration.branch.name, "Nordeschina");
+    assert.equal(migration.branch.kind, "MATRIZ");
+    assert.equal(migration.migrated.opening_stock_movements, 1);
+
+    await db.query(`SELECT
+      set_config('app.user_role','ADM_MASTER',false),
+      set_config('app.user_id','master',false),
+      set_config('app.branch_id','branch-nordeschina',false),
+      set_config('app.seed_unassigned','off',false),
+      set_config('app.transfer_target','',false),
+      set_config('app.allow_master_audit','off',false)`);
+    const recipe = (await db.query(`SELECT r.*,ri.branch_id item_branch_id,ri.item_id,ri.cost_cents
+      FROM recipes r JOIN recipe_items ri ON ri.recipe_id=r.id
+      WHERE app_branch_visible(r.branch_id) AND app_branch_visible(ri.branch_id)
+        AND r.consumer_code='LEGACY-RECIPE'`)).rows[0];
+    assert.equal(recipe.branch_id, "branch-nordeschina");
+    assert.equal(recipe.item_branch_id, "branch-nordeschina");
+    assert.equal(recipe.cost_cents, 125);
+    const items = (await db.query("SELECT id,current_stock,branch_id FROM items ORDER BY id")).rows;
+    assert.equal(items.find(item => item.id === "legacy-item").branch_id, "branch-nordeschina");
+    assert.equal(Number(items.find(item => item.id === "legacy-item").current_stock), 5.125);
+    const movements = (await db.query("SELECT * FROM stock_movements ORDER BY id")).rows;
+    assert.equal(movements.length, 2, "não recria abertura para um item que já tem histórico");
+    const opening = movements.find(movement => movement.item_id === "legacy-item");
+    assert.equal(opening.movement_type, "INITIAL");
+    assert.equal(Number(opening.quantity), 5.125);
+    assert.equal(Number(opening.stock_before), 0);
+    assert.equal(Number(opening.stock_after), 5.125);
+    assert.match(opening.reason, /histórico anterior.*não disponível/i);
+    assert.equal((await db.query("SELECT branch_id FROM audit_logs WHERE id='legacy-item-audit'")).rows[0].branch_id, "branch-nordeschina");
+    assert.equal((await db.query("SELECT branch_id FROM audit_logs WHERE id='global-user-audit'")).rows[0].branch_id, null);
+    assert.deepEqual((await db.query("SELECT branch_id FROM user_branches WHERE user_id='legacy-user'")).rows.map(row => row.branch_id), ["branch-nordeschina"]);
+    assert.equal((await db.query("SELECT count(*)::int count FROM branches WHERE kind='MATRIZ' AND active")).rows[0].count, 1);
+
+    let repeat;
+    await db.transaction(async client => {
+      repeat = await initializeNordeschinaFromLegacy(client);
+    });
+    assert.equal(repeat, null, "reiniciar a migração não duplica dados nem livros de abertura");
+    assert.equal((await db.query("SELECT count(*)::int count FROM stock_movements WHERE item_id='legacy-item'")).rows[0].count, 1);
+  } finally {
+    await db.close();
+  }
+});
+
+test("cria Nordeschina como matriz sem transferir legado para uma filial já existente", async () => {
+  const db = new PGlite();
+  try {
+    await db.exec(schema);
+    await db.query("INSERT INTO branches(id,name,kind) VALUES('existing-filial','Unidade adicional','FILIAL')");
+    await db.query(`SELECT
+      set_config('app.user_role','ADM_MASTER',false),
+      set_config('app.user_id','master',false),
+      set_config('app.branch_id','__unassigned__',false),
+      set_config('app.seed_unassigned','on',false),
+      set_config('app.allow_master_audit','on',false)`);
+    await db.query("INSERT INTO items(id,name,category,unit,current_stock,min_stock,ideal_stock,deduction_mode) VALUES('legacy-primary-item','Saldo legado','Mercearia','kg',3,0,5,'AUTO')");
+    await db.query("INSERT INTO recipes(id,name,consumer_code) VALUES('legacy-primary-recipe','Ficha matriz','LEGACY-MATRIX')");
+    await db.query("INSERT INTO recipe_items(recipe_id,item_id,quantity) VALUES('legacy-primary-recipe','legacy-primary-item',1)");
+
+    let result;
+    await db.transaction(async client => {
+      result = await initializeNordeschinaFromLegacy(client);
+    });
+    assert.equal(result.created, true);
+    assert.equal(result.branch.name, "Nordeschina");
+    assert.equal((await db.query("SELECT count(*)::int count FROM branches WHERE active AND kind='MATRIZ'")).rows[0].count, 1);
+    assert.equal((await db.query("SELECT kind FROM branches WHERE id='existing-filial'")).rows[0].kind, "FILIAL");
+    assert.equal((await db.query("SELECT branch_id FROM recipes WHERE id='legacy-primary-recipe'")).rows[0].branch_id, "branch-nordeschina");
+    assert.equal((await db.query("SELECT branch_id FROM items WHERE id='legacy-primary-item'")).rows[0].branch_id, "branch-nordeschina");
+    assert.equal((await db.query("SELECT count(*)::int count FROM stock_movements WHERE item_id='legacy-primary-item'")).rows[0].count, 1);
   } finally {
     await db.close();
   }
