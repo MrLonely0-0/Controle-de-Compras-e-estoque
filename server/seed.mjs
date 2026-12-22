@@ -1,4 +1,5 @@
 import { db, tx, migrate, hash } from "./db.mjs";
+import { assignLegacyRowsToBranch, initializeNordeschinaFromLegacy } from "./branch-migration.mjs";
 export const catalog = [
   ["Filé de frango", "Proteínas", "kg", 3.5, 8, 20, "AUTO", 1690],
   ["Embalagem box 500 ml", "Embalagens", "un", 18, 50, 150, "AUTO", 89],
@@ -22,34 +23,56 @@ export const catalog = [
   ["Farinha de trigo", "Mercearia", "kg", 10, 4, 18, "MANUAL", 499],
 ];
 export async function seed(password) {
+  try {
+    await tx(client => initializeNordeschinaFromLegacy(client));
+  } catch (error) {
+    if (!String(error.code || "").startsWith("23")) throw error;
+    console.error("Migração do legado pelo seed não concluída; nenhum dado foi alterado:", error.message);
+    return;
+  }
+
   await tx(async (c) => {
     const q = (s, p = []) => c.query(s, p);
-    await q("SELECT set_config('app.user_role','ADM_MASTER',true),set_config('app.branch_id','__unassigned__',true),set_config('app.seed_unassigned','on',true)");
+    const setContext = async (branchId, extra = {}) => q(
+      `SELECT set_config('app.user_role','ADM_MASTER',true),
+              set_config('app.user_id','__seed__',true),
+              set_config('app.branch_id',$1,true),
+              set_config('app.seed_unassigned',$2,true),
+              set_config('app.transfer_target',$3,true),
+              set_config('app.allow_master_audit',$4,true)`,
+      [branchId, extra.seed ? "on" : "off", extra.transferTarget || "", extra.allowMasterAudit ? "on" : "off"],
+    );
+    await setContext("__unassigned__", { seed: true, allowMasterAudit: true });
+
     const existingUsers = (await q("SELECT id,role FROM users")).rows;
+    let existingBranches = (await q("SELECT id,name,kind,active FROM branches ORDER BY created_at,id")).rows;
     if (existingUsers.length) {
-      const existingBranches = (await q("SELECT id FROM branches LIMIT 1")).rows;
       if (!existingBranches.length) {
-        const branchId = "branch-demo";
-        await q("INSERT INTO branches(id,name,kind) VALUES($1,'Demonstração','MATRIZ') ON CONFLICT(id) DO NOTHING",[branchId]);
-        await q("SELECT set_config('app.branch_id',$1,true)",[branchId]);
-        await q("INSERT INTO branch_settings(branch_id) VALUES($1) ON CONFLICT DO NOTHING",[branchId]);
-        await q("SELECT set_config('app.branch_id','__unassigned__',true),set_config('app.transfer_target',$1,true)",[branchId]);
-        await q("SET CONSTRAINTS ALL DEFERRED");
-        for (const table of ["items","stock_movements","catalog_products","recipes","locations","purchases","sales_deductions","purchase_requests","catalog_combo_options","purchase_items","recipe_items"])
-          await q(`UPDATE ${table} SET branch_id=$1 WHERE branch_id IS NULL`,[branchId]);
-        await q(`UPDATE audit_logs SET branch_id=$1 WHERE branch_id IS NULL
-          AND entity_type NOT IN ('users','registrations','branches','branch_settings')`,[branchId]);
-        await q("SELECT set_config('app.branch_id',$1,true)",[branchId]);
-        await q(`INSERT INTO branch_categories(branch_id,name,active)
-          SELECT $1,cc.name,true FROM category_catalog cc
-          WHERE cc.name NOT IN ('Embalagens','Proteínas','Hortifrúti','Mercearia','Bebidas','Molhos','Limpeza','Descartáveis')
-            AND EXISTS (SELECT 1 FROM items i WHERE i.branch_id=$1 AND i.category=cc.name)
-          ON CONFLICT(branch_id,name) DO UPDATE SET active=true`,[branchId]);
-        for (const user of existingUsers) if (user.role !== "ADM_MASTER")
-          await q("INSERT INTO user_branches(user_id,branch_id) VALUES($1,$2) ON CONFLICT DO NOTHING",[user.id,branchId]);
+        const branch = (await q(
+          "INSERT INTO branches(id,name,kind) VALUES('branch-nordeschina','Nordeschina','MATRIZ') RETURNING *",
+        )).rows[0];
+        await setContext(branch.id);
+        await q("INSERT INTO branch_settings(branch_id) VALUES($1) ON CONFLICT DO NOTHING",[branch.id]);
+        await assignLegacyRowsToBranch(c, branch, setContext, { assignExistingUsers: true });
       }
       return;
     }
+    if (existingBranches.length) return;
+
+    const unassigned = Number((await q(`SELECT
+      (SELECT count(*) FROM items WHERE branch_id IS NULL) +
+      (SELECT count(*) FROM stock_movements WHERE branch_id IS NULL) +
+      (SELECT count(*) FROM catalog_products WHERE branch_id IS NULL) +
+      (SELECT count(*) FROM recipes WHERE branch_id IS NULL) +
+      (SELECT count(*) FROM recipe_items WHERE branch_id IS NULL) +
+      (SELECT count(*) FROM locations WHERE branch_id IS NULL) +
+      (SELECT count(*) FROM purchases WHERE branch_id IS NULL) +
+      (SELECT count(*) FROM sales_deductions WHERE branch_id IS NULL) +
+      (SELECT count(*) FROM purchase_requests WHERE branch_id IS NULL) +
+      (SELECT count(*) FROM catalog_combo_options WHERE branch_id IS NULL) +
+      (SELECT count(*) FROM purchase_items WHERE branch_id IS NULL) AS count`)).rows[0].count);
+    if (unassigned) return;
+
     const roles = [
       ["master", "Camila Andrade", "ADM_MASTER"],
       ["admin", "Mariana Costa", "ADM"],
@@ -61,9 +84,9 @@ export async function seed(password) {
         "INSERT INTO users(id,name,email,password_hash,role) VALUES($1,$2,$3,$4,$5)",
         [id, name, `${id}@nordeschina.demo`, hash(password), role],
       );
-    const branchId = "branch-demo";
-    await q("INSERT INTO branches(id,name,kind) VALUES($1,'Demonstração','MATRIZ') ON CONFLICT(id) DO NOTHING",[branchId]);
-    await q("SELECT set_config('app.branch_id',$1,true)",[branchId]);
+    const branchId = "branch-nordeschina";
+    await q("INSERT INTO branches(id,name,kind) VALUES($1,'Nordeschina','MATRIZ')",[branchId]);
+    await setContext(branchId);
     await q("INSERT INTO branch_settings(branch_id) VALUES($1) ON CONFLICT DO NOTHING",[branchId]);
     for (const [userId, , role] of roles) if (role !== "ADM_MASTER")
       await q("INSERT INTO user_branches(user_id,branch_id) VALUES($1,$2) ON CONFLICT DO NOTHING",[userId,branchId]);

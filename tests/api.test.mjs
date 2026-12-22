@@ -337,6 +337,57 @@ test("exclusão de usuário revoga sessões e preserva auditoria", async () => {
   assert.equal(updated.users.some((u) => u.id === target.id), false);
   assert.ok(updated.audit.some((a) => a.entity_id === target.id && a.action === "DELETE"));
   assert.equal((await command(master, "user", { id: target.id, name: "Reativação", email, role: "OPERADOR", active: true })).status, 404);
+
+  const controller = new AbortController();
+  const eventStream = await fetch(`${base}/events`, { headers: { cookie: master }, signal: controller.signal });
+  const reader = eventStream.body.getReader();
+  try {
+    assert.match(Buffer.from((await reader.read()).value).toString(), /event: change/);
+    const reapplyPassword = "NovaSenhaDoAcesso123!";
+    assert.equal((await call("register", {
+      body: { name: "Conta removível", email, password: reapplyPassword },
+    })).status, 202);
+
+    let timer;
+    const event = await Promise.race([
+      reader.read(),
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("SSE não notificou o ADM Master sobre a nova solicitação")), 5000); }),
+    ]).finally(() => clearTimeout(timer));
+    assert.match(Buffer.from(event.value).toString(), /event: change/);
+
+    const pending = (await state(master)).registrations.find(registration => registration.email === email && registration.status === "PENDING");
+    assert.ok(pending, "a solicitação precisa aparecer na tela de aprovação do Master");
+    assert.equal((await command(master, "reviewRegistration", {
+      id: pending.id,
+      decision: "approve",
+      role: "OPERADOR",
+      branchIds: [branchId],
+    })).status, 200);
+    assert.equal((await call("login", { body: { email, password: "SenhaMuitoSegura123!" } })).status, 401);
+    const restoredLogin = await call("login", { body: { email, password: reapplyPassword } });
+    assert.equal(restoredLogin.status, 200);
+    assert.equal((await state(master)).users.find(user => user.email === email).id, target.id, "a reaprovação restaura a conta e preserva a identidade histórica");
+
+    const updatePassword = async password => command(master, "user", {
+      id: target.id,
+      name: "Conta removível",
+      email,
+      role: "OPERADOR",
+      active: true,
+      password,
+      branchIds: [branchId],
+    });
+    const firstChangedPassword = "SenhaAtualizada123!";
+    const secondChangedPassword = "SenhaAtualizada456!";
+    assert.equal((await updatePassword(firstChangedPassword)).status, 200);
+    assert.equal((await call("login", { body: { email, password: reapplyPassword } })).status, 401);
+    assert.equal((await call("login", { body: { email, password: firstChangedPassword } })).status, 200);
+    assert.equal((await updatePassword(secondChangedPassword)).status, 200);
+    assert.equal((await call("login", { body: { email, password: firstChangedPassword } })).status, 401);
+    assert.equal((await call("login", { body: { email, password: secondChangedPassword } })).status, 200);
+  } finally {
+    controller.abort();
+  }
 });
 
 test("versão disponível do desktop é pública e ignora valores inválidos", async () => {
@@ -690,6 +741,8 @@ test("filiais isolam dados, exigem vínculo e permitem troca controlada", async 
   const before = await state(master, primary);
   assert.ok(before.items.length >= 20);
   assert.ok(before.items.some(item => item.id === "i0"));
+  const primaryRecipeIds = before.recipes.map(recipe => recipe.id).sort();
+  assert.ok(primaryRecipeIds.length > 0, "as fichas existentes precisam continuar visíveis na matriz");
   const created = await command(master, "branchCreate", {
     name: "Filial de Teste",
     kind: "FILIAL",
@@ -711,6 +764,7 @@ test("filiais isolam dados, exigem vínculo e permitem troca controlada", async 
   assert.equal(emptyBranch.requests.length, 0);
   assert.equal(emptyBranch.history.length, 0);
   assert.equal(emptyBranch.purchases.length, 0);
+  assert.deepEqual((await state(master, primary)).recipes.map(recipe => recipe.id).sort(), primaryRecipeIds, "criar filial adicional não apaga nem oculta as fichas da matriz");
   assert.equal((await state(operator, target.id)).branch_required, true, "sem membership não pode selecionar filial alheia");
 
   const masterState = await state(master, primary);

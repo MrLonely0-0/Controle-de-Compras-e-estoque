@@ -11,6 +11,11 @@ import {
   listenChanges,
 } from "./db.mjs";
 import { seed } from "./seed.mjs";
+import {
+  assignLegacyRowsToBranch,
+  backfillOpeningStockLedger,
+  initializeNordeschinaFromLegacy,
+} from "./branch-migration.mjs";
 import { resolve } from "node:path";
 const app = express();
 app.disable("x-powered-by");
@@ -326,13 +331,23 @@ app.post("/api/register", async (r, s) => {
     .strict()
     .parse(r.body);
   const email = b.email.toLowerCase();
-  const result = await query(
-    `INSERT INTO registrations(id,name,email,password_hash)
-    SELECT $1,$2,$3,$4 WHERE NOT EXISTS (SELECT 1 FROM users WHERE email=$3)
-    ON CONFLICT DO NOTHING RETURNING id`,
-    [id(), b.name, email, hash(b.password)],
-  );
-  if (result.rows.length) await query("SELECT pg_notify('changes','{}')");
+  await tx(async client => {
+    // Serialize requests for one normalized e-mail, including races with another request.
+    await client.query("SELECT pg_advisory_xact_lock(hashtext('registration'),hashtext($1))", [email]);
+    const result = await client.query(
+      `INSERT INTO registrations(id,name,email,password_hash)
+       SELECT $1,$2,$3,$4
+       WHERE NOT EXISTS (
+         SELECT 1 FROM users WHERE lower(email)=lower($3) AND deleted_at IS NULL
+       )
+         AND NOT EXISTS (
+           SELECT 1 FROM registrations WHERE lower(email)=lower($3) AND status='PENDING'
+         )
+       ON CONFLICT DO NOTHING RETURNING id`,
+      [id(), b.name, email, hash(b.password)],
+    );
+    if (result.rows.length) await client.query("SELECT pg_notify('changes','{}')");
+  });
   s.status(202).json({
     message:
       "Se o e-mail estiver disponível, a solicitação ficará aguardando aprovação do ADM Master.",
@@ -408,6 +423,17 @@ app.post("/api/logout", async (r, s) => {
 });
 const streams = new Set();
 await migrate();
+const migrationActor = { id: "__schema_migration__", role: "ADM_MASTER" };
+try {
+  await tx(client => initializeNordeschinaFromLegacy(client));
+} catch (error) {
+  if (!String(error.code || "").startsWith("23")) throw error;
+  console.error("Migração automática do legado não concluída; os dados foram mantidos sem alteração:", error.message);
+}
+await tx(client => backfillOpeningStockLedger(
+  client,
+  (branchId, extra) => setBranchContext(client, migrationActor, branchId, extra),
+));
 // Limit retention; failed attempts never include passwords, e-mail addresses or IPs.
 const pruneSecurityEvents = () => query("DELETE FROM security_events WHERE created_at < now() - interval '30 days'").catch((error) => console.error("Falha ao expirar eventos de segurança:", error.message));
 await pruneSecurityEvents();
@@ -637,23 +663,11 @@ app.post("/api/commands/:type", async (r, s) => {
     }
     if (t === "branchAssignLegacy") {
       const target = await one(c,"SELECT * FROM branches WHERE id=$1 AND active FOR UPDATE",[b.branchId]);
-      await setBranchContext(c,u,"__unassigned__",{transferTarget:target.id});
-      await q("SET CONSTRAINTS ALL DEFERRED");
-      const transferred = {};
-      for (const table of ["items","stock_movements","catalog_products","recipes","locations","purchases","sales_deductions","purchase_requests","catalog_combo_options","purchase_items","recipe_items"]) {
-        const result = await q(`UPDATE ${table} SET branch_id=$1 WHERE branch_id IS NULL RETURNING 1`,[target.id]);
-        transferred[table] = result.rowCount;
-      }
-      const auditTransfer = await q(`UPDATE audit_logs SET branch_id=$1
-        WHERE branch_id IS NULL AND entity_type NOT IN ('users','registrations','branches','branch_settings')
-        RETURNING 1`,[target.id]);
-      transferred.audit_logs = auditTransfer.rowCount;
-      await setBranchContext(c,u,target.id);
-      await q(`INSERT INTO branch_categories(branch_id,name,active)
-        SELECT $1,cc.name,true FROM category_catalog cc
-        WHERE cc.name NOT IN ('Embalagens','Proteínas','Hortifrúti','Mercearia','Bebidas','Molhos','Limpeza','Descartáveis')
-          AND EXISTS (SELECT 1 FROM items i WHERE i.branch_id=$1 AND i.category=cc.name)
-        ON CONFLICT(branch_id,name) DO UPDATE SET active=true`,[target.id]);
+      const transferred = await assignLegacyRowsToBranch(
+        c,
+        target,
+        (branchId, extra) => setBranchContext(c,u,branchId,extra),
+      );
       await audit("UPDATE","branches",target.id,`Dados antigos atribuídos a ${target.name}`,null,transferred);
     }
     const getItem = (k) =>
@@ -1132,21 +1146,50 @@ app.post("/api/commands/:type", async (r, s) => {
         throw fail("Esta solicitação já foi revisada.", 409);
       const approve = b.decision === "approve";
       if (approve) {
-        const created = await q(
-          "INSERT INTO users(id,name,email,password_hash,role,active) VALUES($1,$2,$3,$4,$5,true) ON CONFLICT(email) DO NOTHING RETURNING id",
-          [id(), pending.name, pending.email, pending.password_hash, b.role],
-        );
-        if (!created.rows.length)
-          throw fail(
-            "Já há uma conta com esse e-mail. Use a gestão de usuários ou recuse esta solicitação.",
-            409,
+        const existing = (await q(
+          "SELECT id,deleted_at FROM users WHERE lower(email)=lower($1) ORDER BY id FOR UPDATE",
+          [pending.email],
+        )).rows;
+        if (existing.length > 1)
+          throw fail("Há mais de uma conta com este e-mail, incluindo variações de maiúsculas. Resolva a duplicidade antes de aprovar.", 409);
+
+        let userId;
+        if (existing.length) {
+          if (!existing[0].deleted_at)
+            throw fail(
+              "Já há uma conta com esse e-mail. Use a gestão de usuários ou recuse esta solicitação.",
+              409,
+            );
+          const restored = await q(
+            `UPDATE users SET name=$2,email=$3,password_hash=$4,role=$5,
+               active=true,deleted_at=NULL WHERE id=$1 AND deleted_at IS NOT NULL
+             RETURNING id`,
+            [existing[0].id, pending.name, pending.email, pending.password_hash, b.role],
           );
+          if (!restored.rows.length)
+            throw fail("A conta foi alterada durante a aprovação. Recarregue a tela e tente novamente.", 409);
+          userId = restored.rows[0].id;
+          await q("DELETE FROM sessions WHERE user_id=$1", [userId]);
+          await q("DELETE FROM user_branches WHERE user_id=$1", [userId]);
+        } else {
+          const created = await q(
+            "INSERT INTO users(id,name,email,password_hash,role,active) VALUES($1,$2,$3,$4,$5,true) ON CONFLICT(email) DO NOTHING RETURNING id",
+            [id(), pending.name, pending.email, pending.password_hash, b.role],
+          );
+          if (!created.rows.length)
+            throw fail(
+              "Já há uma conta com esse e-mail. Use a gestão de usuários ou recuse esta solicitação.",
+              409,
+            );
+          userId = created.rows[0].id;
+        }
+
         const branchIds = b.branchIds || [];
         if (!branchIds.length) throw fail("Vincule o novo usuário a pelo menos uma filial.");
         if (new Set(branchIds).size !== branchIds.length) throw fail("Filiais duplicadas.");
         const validBranches = await q("SELECT id FROM branches WHERE active AND id=ANY($1::text[])",[branchIds]);
         if (validBranches.rows.length !== branchIds.length) throw fail("Selecione somente filiais ativas.");
-        for (const branchId of branchIds) await q("INSERT INTO user_branches(user_id,branch_id) VALUES($1,$2) ON CONFLICT DO NOTHING",[created.rows[0].id,branchId]);
+        for (const branchId of branchIds) await q("INSERT INTO user_branches(user_id,branch_id) VALUES($1,$2) ON CONFLICT DO NOTHING",[userId,branchId]);
       }
       const next = await one(
         c,
@@ -1193,6 +1236,7 @@ app.post("/api/commands/:type", async (r, s) => {
       if (k === u.id && (!b.active || b.role !== "ADM_MASTER"))
         throw fail("Você não pode remover o seu próprio acesso Master.");
       if (!b.id && !b.password) throw fail("Informe a senha inicial.");
+      const passwordHash = b.password ? hash(b.password) : null;
       const n = await one(
         c,
         "INSERT INTO users(id,name,email,password_hash,role,active) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(id) DO UPDATE SET name=$2,email=$3,password_hash=COALESCE($7,users.password_hash),role=$5,active=$6 RETURNING id,name,email,role,active",
@@ -1200,10 +1244,10 @@ app.post("/api/commands/:type", async (r, s) => {
           k,
           b.name,
           b.email.toLowerCase(),
-          b.password ? hash(b.password) : "",
+          passwordHash || "",
           b.role,
           b.active,
-          b.password ? hash(b.password) : null,
+          passwordHash,
         ],
       );
       if (b.password || !b.active)
