@@ -4,7 +4,7 @@
   "description": "Gestão de compras e estoque para a operação Nordeschina Delivery",
   "main": "desktop/main.cjs",
   "scripts": {
-    "test": "node --test tests/api.test.mjs tests/import.test.mjs",
+    "test": "node --test tests/api.test.mjs tests/import.test.mjs tests/backend.test.mjs",
     "dev": "concurrently -k \"node server/app.mjs\" \"vite --host 0.0.0.0\"",
     "build": "tsc --noEmit && vite build",
     "start": "NODE_ENV=production node --env-file-if-exists=.env server/app.mjs",

@@ -11,6 +11,7 @@ import {
   listenChanges,
 } from "./db.mjs";
 import { seed } from "./seed.mjs";
+import { consumeWindowAttempt, pruneExpiredBuckets } from "./rate-limit.mjs";
 import {
   assignLegacyRowsToBranch,
   backfillOpeningStockLedger,
@@ -274,16 +275,13 @@ app.use("/api", (r, s, n) => {
 });
 const attempts = new Map();
 app.post("/api/login", async (r, s) => {
-  const now = Date.now();
-  for (const [k, v] of attempts) if (v.until < now) attempts.delete(k);
   const ip = r.ip || "";
-  const a = attempts.get(ip) || { count: 0, until: now + 60000 };
-  if (a.count++ >= 10) {
-    if (a.count === 11) await query("INSERT INTO security_events(id,kind) VALUES($1,'LOGIN_THROTTLED')", [id()]);
-    attempts.set(ip, a);
+  const attempt = consumeWindowAttempt(attempts, ip, { limit: 10, windowMs: 60000 });
+  if (!attempt.allowed) {
+    if (attempt.firstBlocked)
+      await query("INSERT INTO security_events(id,kind) VALUES($1,'LOGIN_THROTTLED')", [id()]);
     throw fail("Muitas tentativas. Aguarde um minuto.", 429);
   }
-  attempts.set(ip, a);
   const b = z
     .object({
       email: z.string().email().max(150),
@@ -310,18 +308,14 @@ app.post("/api/login", async (r, s) => {
   s.json({ id: u.id, name: u.name, role: u.role });
 });
 const registrationAttempts = new Map();
+setInterval(() => {
+  pruneExpiredBuckets(attempts);
+  pruneExpiredBuckets(registrationAttempts);
+}, 60000).unref();
 app.post("/api/register", async (r, s) => {
-  const now = Date.now();
-  for (const [k, v] of registrationAttempts)
-    if (v.until < now) registrationAttempts.delete(k);
   const ip = r.ip || "";
-  const attempt = registrationAttempts.get(ip) || {
-    count: 0,
-    until: now + 60000,
-  };
-  if (attempt.count++ >= 5)
+  if (!consumeWindowAttempt(registrationAttempts, ip, { limit: 5, windowMs: 60000 }).allowed)
     throw fail("Muitas solicitações. Tente novamente em um minuto.", 429);
-  registrationAttempts.set(ip, attempt);
   const b = z
     .object({
       name: z.string().trim().min(2).max(150),

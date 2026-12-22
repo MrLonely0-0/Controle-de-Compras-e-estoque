@@ -320,10 +320,21 @@ test("cadastro exige aprovação Master e aplica as permissões do perfil escolh
   );
 });
 
-test("exclusão de usuário revoga sessões e preserva auditoria", async () => {
+test("exclusão e novo pedido mantêm o histórico aprovado e notificam o Master", async () => {
   const email = `exclusao-${randomUUID()}@example.com`;
   const branchId = (await state(master)).active_branch.id;
-  assert.equal((await command(master, "user", { name: "Conta removível", email, password: "SenhaMuitoSegura123!", role: "OPERADOR", active: true, branchIds: [branchId] })).status, 200);
+  const originalPassword = "SenhaMuitoSegura123!";
+  assert.equal((await call("register", {
+    body: { name: "Conta removível", email, password: originalPassword },
+  })).status, 202);
+  const firstRequest = (await state(master)).registrations.find(registration => registration.email === email && registration.status === "PENDING");
+  assert.ok(firstRequest);
+  assert.equal((await command(master, "reviewRegistration", {
+    id: firstRequest.id,
+    decision: "approve",
+    role: "OPERADOR",
+    branchIds: [branchId],
+  })).status, 200);
   const target = (await state(master)).users.find((u) => u.email === email);
   assert.ok(target);
   const login = await call("login", { body: { email, password: "SenhaMuitoSegura123!" } });
@@ -355,8 +366,11 @@ test("exclusão de usuário revoga sessões e preserva auditoria", async () => {
     ]).finally(() => clearTimeout(timer));
     assert.match(Buffer.from(event.value).toString(), /event: change/);
 
-    const pending = (await state(master)).registrations.find(registration => registration.email === email && registration.status === "PENDING");
+    const registrationHistory = (await state(master)).registrations.filter(registration => registration.email === email);
+    const pending = registrationHistory.find(registration => registration.status === "PENDING");
     assert.ok(pending, "a solicitação precisa aparecer na tela de aprovação do Master");
+    assert.equal(registrationHistory.filter(registration => registration.status === "APPROVED").length, 1, "a aprovação anterior continua preservada como histórico");
+    assert.equal(registrationHistory.filter(registration => registration.status === "PENDING").length, 1, "o pedido novo precisa ter linha pendente própria");
     assert.equal((await command(master, "reviewRegistration", {
       id: pending.id,
       decision: "approve",
@@ -836,4 +850,21 @@ test("filiais isolam dados, exigem vínculo e permitem troca controlada", async 
     notes: "teste sem vínculo",
   }, randomUUID(), target.id);
   assert.equal(unauthorized.status, 409);
+});
+
+test("login bloqueia depois de dez tentativas e registra um único evento de throttling", async () => {
+  assert.equal((await call("login", {
+    body: { email: "master@nordeschina.demo", password: "Nordeschina2026!" },
+  })).status, 200, "login válido reinicia a janela do limitador");
+  for (let attempt = 0; attempt < 10; attempt++) {
+    assert.equal((await call("login", {
+      body: { email: "nao-existe@example.com", password: "senha-incorreta" },
+    })).status, 401);
+  }
+  assert.equal((await call("login", {
+    body: { email: "nao-existe@example.com", password: "senha-incorreta" },
+  })).status, 429);
+  const report = await call("security", { cookie: master });
+  assert.equal(report.status, 200);
+  assert.ok(report.body.summary.throttled_logins >= 1);
 });
